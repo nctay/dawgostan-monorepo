@@ -15,7 +15,7 @@ vi.mock("@dawgostan/media-processing", async importOriginal => ({
   normalizePhotoForTelegram: async (filePath: string, mimeType: string) => ({ filePath, mimeType }),
 }));
 
-describe.skipIf(!databaseUrl)("public copies of w.tv downloads on PostgreSQL", () => {
+describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL", () => {
   const schema = `download_public_${randomUUID().replaceAll("-", "")}`;
   const fixture = new URL(databaseUrl ?? "postgresql://localhost/test");
   fixture.searchParams.set("schema", schema);
@@ -62,6 +62,34 @@ describe.skipIf(!databaseUrl)("public copies of w.tv downloads on PostgreSQL", (
     await prisma.$disconnect();
     vi.unstubAllEnvs();
   });
+
+  it.each([true, false])("publishes the permitted Kick author after a shared pending download (original skip %s)", async skip => {
+    const { prisma } = await import("../prisma.js");
+    const { ingestChatMessage } = await import("./twitch.js");
+    const { processPublicReposts } = await import("./public-reposts.js");
+    const streamerLogin = `kick_streamer_${skip}`;
+    await prisma.streamSession.create({ data: {
+      streamer: { create: { platform: "kick", login: streamerLogin, displayName: streamerLogin, twitchUserId: `kick:${skip}` } },
+      startedAt: new Date(Date.now() - 60_000),
+    } });
+    const url = direct(`kick-pending-${skip}`);
+    vi.stubGlobal("fetch", async () => new Response(url, { headers: { "content-type": "image/jpeg" } }));
+    const upload = vi.spyOn(Api.prototype, "sendPhoto").mockResolvedValue(photo(21));
+    const copy = vi.spyOn(Api.prototype, "copyMessage").mockResolvedValue({ message_id: 121 });
+    await ingestChatMessage({ platform: "kick", streamerLogin, twitchMessageId: "original", authorName: "original",
+      postedAt: new Date(), messageText: `${skip ? "!skip_tg " : ""}original caption ${url}` });
+    await ingestChatMessage({ platform: "kick", streamerLogin, twitchMessageId: "permitted", authorName: "permitted",
+      postedAt: new Date(), messageText: `public caption ${url}` });
+    await download();
+    expect(upload.mock.calls.map(([chat]) => chat)).toEqual([storage]);
+    expect(copy).not.toHaveBeenCalled();
+    await processPublicReposts();
+    await processPublicReposts();
+    expect(copy.mock.calls).toEqual([[channel, storage, 21, expect.objectContaining({
+      caption: expect.stringContaining(skip ? "#user_k_permitted: public caption" : "#user_k_original: original caption"),
+    })]]);
+    expect(await prisma.chatPost.count({ where: { normalizedUrl: url, status: "stored" } })).toBe(2);
+  }, 15_000);
 
   it("applies an edit received during the storage upload and delivers an independent public post once", async () => {
     const { prisma } = await import("../prisma.js");

@@ -136,7 +136,7 @@ async function processOneJob(): Promise<boolean> {
     const finishStorage = async (asset: Asset) => {
       await markStoredReferences(asset.id, normalizedUrl, job.id, job.chatPostId, existingByUrl?.id ?? job.assetId);
       const sourceId = job.chatPost.rawTwitchMessageId ?? job.chatPost.twitchMessageId;
-      if (!sourceId?.startsWith("wtv:")) await publishStoredTelegramMedia(asset, publicMetadata(job));
+      if (job.chatPost.streamSession.streamer.platform !== "kick" && !sourceId?.startsWith("wtv:")) await publishStoredTelegramMedia(asset, publicMetadata(job));
     };
     const existingStoredAsset = existingByUrl?.status === "stored" ? existingByUrl : await findStoredAssetForNormalizedUrl(normalizedUrl);
     if (existingStoredAsset) {
