@@ -3,7 +3,7 @@ import { Bot, BotError, Composer, GrammyError, HttpError, InlineKeyboard } from 
 import { sequentialize } from "@grammyjs/runner";
 import type { Context } from "grammy";
 import { stripSkipTelegramPublicTag } from "@dawgostan/core";
-import type { Prisma } from "@prisma/client";
+import type { Prisma, StreamPlatform } from "@prisma/client";
 import { allowedUserIds, env, privateStreamerLogins } from "./env.js";
 import { prisma } from "./prisma.js";
 import { canRetryTelegramSend, ChatRateLimiter, publicTelegramFetch, telegramCall, telegramSignal } from "./rate-limit.js";
@@ -391,7 +391,7 @@ async function sendStream(ctx: Context, streamId: string, type: MediaFilter, off
     include: { asset: true, streamSession: { include: { streamer: true } } },
   });
 
-  await ctx.reply(`${session.streamer.displayName} / ${formatDate(session.startedAt)}\n${session.title ?? "Без названия"}`, {
+  await ctx.reply(`${streamerLabel(session.streamer)} / ${formatDate(session.startedAt)}\n${session.title ?? "Без названия"}`, {
     reply_markup: streamKeyboard(streamId, type, offset + pageSize),
   });
   await sendPosts(ctx, uniquePostsByAsset(posts));
@@ -440,7 +440,7 @@ async function sendPublicStreamers(ctx: Context, offset: number): Promise<void> 
 
   const keyboard = new InlineKeyboard();
   for (const streamer of streamers) {
-    keyboard.text(streamer.displayName, `pub:streamer:${streamer.id}:0`).row();
+    keyboard.text(streamerLabel(streamer), `pub:streamer:${streamer.id}:0`).row();
   }
   keyboard.text("Показать еще", `pub:streamers:${offset + pageSize}`);
 
@@ -489,7 +489,7 @@ async function sendPublicStreams(ctx: Context, streamerId: string, offset: numbe
   }
   keyboard.text("Назад к стримерам", "pub:streamers:0").row().text("Показать еще", `pub:streamer:${streamerId}:${offset + pageSize}`);
 
-  await ctx.reply(`Стримы: ${streamer.displayName}`, { reply_markup: keyboard });
+  await ctx.reply(`Стримы: ${streamerLabel(streamer)}`, { reply_markup: keyboard });
 }
 
 async function sendPublicMessages(ctx: Context, streamId: string, offset: number, claimPage: () => Promise<boolean>, after = false): Promise<void> {
@@ -545,7 +545,7 @@ async function sendPublicMessages(ctx: Context, streamId: string, offset: number
   // once it reaches the front of its chat, immediately before the first send.
   await publicPageLimiter.waitForTurn(ctx.chat!.id);
   if (!(await claimPage())) return;
-  await send(() => ctx.reply(`${session.streamer.displayName} / ${formatDate(session.startedAt)}`));
+  await send(() => ctx.reply(`${streamerLabel(session.streamer)} / ${formatDate(session.startedAt)}`));
 
   let copied = 0;
   for (const { assetId } of posts) {
@@ -632,22 +632,27 @@ function baseFilterKeyboard(prefix: string, type: MediaFilter): InlineKeyboard {
     .text(type === "video" ? "Видео *" : "Видео", callback("video"));
 }
 
-function sessionsKeyboard(sessions: Array<{ id: string; streamer: { displayName: string }; startedAt: Date }>): InlineKeyboard {
+function streamerLabel(streamer: { displayName: string; platform?: StreamPlatform }): string {
+  const platform = streamer.platform === "wtv" ? "W.tv" : streamer.platform === "kick" ? "Kick" : null;
+  return platform ? `${streamer.displayName} (${platform})` : streamer.displayName;
+}
+
+function sessionsKeyboard(sessions: Array<{ id: string; streamer: { displayName: string; platform?: StreamPlatform }; startedAt: Date }>): InlineKeyboard {
   const keyboard = new InlineKeyboard();
   for (const session of sessions) {
-    keyboard.text(`${session.streamer.displayName} ${formatDate(session.startedAt)}`, `openstream:${session.id}`).row();
+    keyboard.text(`${streamerLabel(session.streamer)} ${formatDate(session.startedAt)}`, `openstream:${session.id}`).row();
   }
   return keyboard;
 }
 
-function formatSessions(sessions: Array<{ id: string; title: string | null; status: string; startedAt: Date; streamer: { displayName: string }; _count: { posts: number } }>): string {
+function formatSessions(sessions: Array<{ id: string; title: string | null; status: string; startedAt: Date; streamer: { displayName: string; platform?: StreamPlatform }; _count: { posts: number } }>): string {
   return sessions
-    .map((session) => [`${session.streamer.displayName} (${session.status})`, formatDate(session.startedAt), session.title ?? "Без названия", `id: ${session.id}`, `posts: ${session._count.posts}`].join("\n"))
+    .map((session) => [`${streamerLabel(session.streamer)} (${session.status})`, formatDate(session.startedAt), session.title ?? "Без названия", `id: ${session.id}`, `posts: ${session._count.posts}`].join("\n"))
     .join("\n\n");
 }
 
 function mediaCaption(post: PostWithMedia): string {
-  return [`${post.streamSession.streamer.displayName} / ${formatDate(post.postedAt)}`, post.authorName, post.normalizedUrl].join("\n");
+  return [`${streamerLabel(post.streamSession.streamer)} / ${formatDate(post.postedAt)}`, post.authorName, post.normalizedUrl].join("\n");
 }
 
 function publicStoredPostWhere() {

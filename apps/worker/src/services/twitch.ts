@@ -1,11 +1,11 @@
 import tmi from "tmi.js";
 import WebSocket from "ws";
-import { Prisma } from "@prisma/client";
+import { Prisma, type StreamPlatform } from "@prisma/client";
 import { extractUrls, normalizeUrl, toUrl } from "@dawgostan/core";
 import { prisma } from "../prisma.js";
 import { env, privateStreamerLogins } from "../env.js";
 import { hasSkipTelegramPublicTag, isIgnoredChatAuthor, isIgnoredChatCommand, stripSkipTelegramPublicTag } from "./chat-filter.js";
-import { prepareWtvMessage, resolveWtvRedirect } from "./wtv-short-links.js";
+import { prepareWtvMessage, resolveWtvRedirect, scopeWtvMessageIds } from "./wtv-short-links.js";
 import { saveChatMediaPost } from "./chat-media-post.js";
 import { isWithinOfflineGrace, offlineGraceMs } from "./stream-grace.js";
 import { publishDeletedChatMessage, publishStoredTelegramMedia } from "./telegram-storage.js";
@@ -23,6 +23,8 @@ type TwitchStream = {
 
 type ChatMessageInput = {
   streamerLogin: string;
+  platform?: StreamPlatform;
+  streamerExternalId?: string;
   twitchMessageId?: string;
   authorTwitchId?: string;
   authorLogin?: string;
@@ -36,6 +38,8 @@ type ChatMessageInput = {
 };
 
 type ChatMessageContext = {
+  streamerId: string;
+  streamerExternalId: string;
   streamSessionId: string | null;
   startedAt: Date | null;
   youtubeDisabledUntil: Date | null;
@@ -121,7 +125,7 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
   for (const login of channelLogins()) {
     if (!liveLogins.has(login)) {
       const streamerUpdate = await prisma.streamer.updateMany({
-        where: { login },
+        where: { platform: "twitch", login },
         data: { lastStatus: "offline", lastCheckedAt: new Date() },
       });
       const sessionUpdate = await markStreamerOffline(login);
@@ -290,7 +294,9 @@ function attachChatHandlers(client: InstanceType<typeof tmi.Client>): void {
     }
 
     const input: ChatMessageInput = {
+      platform: "twitch",
       streamerLogin: login,
+      streamerExternalId: tags["room-id"],
       twitchMessageId: tags.id,
       authorTwitchId: tags["user-id"],
       authorLogin: tags.username,
@@ -376,7 +382,7 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
   if (message.metadata.subscription_type === "stream.online") {
     console.log(`[eventsub] stream.online ${login}`);
     const streamer = await prisma.streamer.upsert({
-      where: { login },
+      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: event.broadcaster_user_id } },
       create: {
         twitchUserId: event.broadcaster_user_id,
         login,
@@ -384,7 +390,7 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
         lastStatus: "online",
         lastCheckedAt: new Date(),
       },
-      update: { lastStatus: "online", lastCheckedAt: new Date(), displayName: event.broadcaster_user_name },
+      update: { login, lastStatus: "online", lastCheckedAt: new Date(), displayName: event.broadcaster_user_name },
     });
     const active = await prisma.streamSession.findFirst({ where: { streamerId: streamer.id, status: "live" } });
     if (active && (!active.twitchStreamId || active.twitchStreamId === event.id || isWithinOfflineGrace(active.endedAt, event.started_at ? new Date(event.started_at) : new Date()))) {
@@ -417,8 +423,8 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
 
   if (message.metadata.subscription_type === "stream.offline") {
     console.log(`[eventsub] stream.offline ${login}`);
-    await prisma.streamer.updateMany({ where: { login }, data: { lastStatus: "offline", lastCheckedAt: new Date() } });
-    await markStreamerOffline(login);
+    await prisma.streamer.updateMany({ where: { platform: "twitch", twitchUserId: event.broadcaster_user_id }, data: { lastStatus: "offline", lastCheckedAt: new Date() } });
+    await markStreamerOffline(login, event.broadcaster_user_id);
   }
 
   if (message.metadata.subscription_type === "channel.chat.message_delete") {
@@ -428,7 +434,7 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
 
 async function subscribeEventSub(sessionId: string, signal?: AbortSignal): Promise<void> {
   const token = env.TWITCH_EVENTSUB_USER_TOKEN || (await getAppToken(signal));
-  const streamers = await prisma.streamer.findMany({ where: { enabled: true, login: { in: channelLogins() } } });
+  const streamers = await prisma.streamer.findMany({ where: { platform: "twitch", enabled: true, login: { in: channelLogins() } } });
   const specs = streamers.flatMap((streamer) => eventSubSubscriptionSpecs(streamer.twitchUserId));
   const results = await Promise.all(
     specs.map(async (spec) => {
@@ -493,7 +499,7 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
     return;
   }
 
-  const streamer = await prisma.streamer.findUnique({ where: { login } });
+  const streamer = await prisma.streamer.findUnique({ where: { platform_twitchUserId: { platform: "twitch", twitchUserId: event.broadcaster_user_id } } });
   if (!streamer) {
     console.warn(`[eventsub] deleted message ignored unknown-streamer login=${login}`);
     return;
@@ -601,7 +607,7 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
 function chatMessageContextSql(input: ChatMessageInput) {
   const cutoff = new Date(input.postedAt.getTime() - offlineGraceMs);
   return Prisma.sql`
-    SELECT streamer.id AS "streamerId", streamer."youtubeDisabledUntil",
+    SELECT streamer.id AS "streamerId", streamer."twitchUserId" AS "streamerExternalId", streamer."youtubeDisabledUntil",
            session.id AS "streamSessionId", session."startedAt"
     FROM streamers AS streamer
     LEFT JOIN stream_sessions AS session
@@ -609,6 +615,8 @@ function chatMessageContextSql(input: ChatMessageInput) {
       AND session."startedAt" <= (${input.postedAt}::timestamptz AT TIME ZONE 'UTC')
       AND (session."endedAt" IS NULL OR session."endedAt" > (${cutoff}::timestamptz AT TIME ZONE 'UTC'))
     WHERE streamer.login = ${input.streamerLogin}
+      AND streamer.platform = ${input.platform ?? (input.twitchMessageId?.startsWith("wtv:") ? "wtv" : "twitch")}::"StreamPlatform"
+      AND (${input.streamerExternalId ?? null}::text IS NULL OR streamer."twitchUserId" = ${input.streamerExternalId ?? null})
     ORDER BY session."startedAt" DESC
     LIMIT 1
   `;
@@ -678,6 +686,15 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
     return;
   }
 
+  if (input.twitchMessageId && input.platform && input.platform !== "twitch") {
+    const id = input.twitchMessageId;
+    const externalId = context.streamerExternalId.startsWith(`${input.platform}:`)
+      ? context.streamerExternalId : `${input.platform}:${context.streamerExternalId}`;
+    const scopedId = input.platform === "wtv"
+      ? (await scopeWtvMessageIds(externalId, [id]))[0]!
+      : id.startsWith(`${externalId}:`) ? id : `${externalId}:${id.replace(/^kick:/, "")}`;
+    input = { ...input, twitchMessageId: scopedId };
+  }
   const wtvMessageId = input.twitchMessageId?.startsWith("wtv:") ? input.twitchMessageId : undefined;
   let candidates = [...new Set(urls)];
   if (input.wtvSessionId && input.wtvSessionId !== context.streamSessionId) return;
@@ -791,7 +808,7 @@ async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Pro
   console.log(`[twitch] synced users=${body.data.map((user) => user.login).join(",") || "none"}`);
   for (const user of body.data) {
     await prisma.streamer.upsert({
-      where: { login: user.login.toLowerCase() },
+      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: user.id } },
       create: {
         twitchUserId: user.id,
         login: user.login.toLowerCase(),
@@ -800,7 +817,7 @@ async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Pro
         lastCheckedAt: new Date(),
       },
       update: {
-        twitchUserId: user.id,
+        login: user.login.toLowerCase(),
         displayName: user.display_name,
       },
     });
@@ -827,7 +844,7 @@ async function getActiveOrGraceSession(streamerId: string, seenAt: Date) {
 
 async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
   const streamer = await prisma.streamer.upsert({
-    where: { login: stream.user_login.toLowerCase() },
+    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: stream.user_id } },
     create: {
       twitchUserId: stream.user_id,
       login: stream.user_login.toLowerCase(),
@@ -836,7 +853,7 @@ async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
       lastCheckedAt: new Date(),
     },
     update: {
-      twitchUserId: stream.user_id,
+      login: stream.user_login.toLowerCase(),
       displayName: stream.user_name,
       lastStatus: "online",
       lastCheckedAt: new Date(),
@@ -879,9 +896,9 @@ async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
   });
 }
 
-async function markStreamerOffline(login: string) {
+async function markStreamerOffline(login: string, externalId?: string) {
   return prisma.streamSession.updateMany({
-    where: { streamer: { login }, status: "live", endedAt: null },
+    where: { streamer: { platform: "twitch", login, ...(externalId ? { twitchUserId: externalId } : {}) }, status: "live", endedAt: null },
     data: { endedAt: new Date() },
   });
 }
@@ -889,7 +906,7 @@ async function markStreamerOffline(login: string) {
 async function finalizeExpiredGraceSessions(logins: string[]): Promise<void> {
   const cutoff = new Date(Date.now() - offlineGraceMs);
   const update = await prisma.streamSession.updateMany({
-    where: { streamer: { login: { in: logins }, NOT: { twitchUserId: { startsWith: "wtv:" } } }, status: "live", endedAt: { lt: cutoff } },
+    where: { streamer: { platform: "twitch", login: { in: logins } }, status: "live", endedAt: { lt: cutoff } },
     data: { status: "ended" },
   });
   if (update.count > 0) console.log(`[twitch] finalized grace sessions=${update.count}`);

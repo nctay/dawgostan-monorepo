@@ -275,7 +275,7 @@ describe.skipIf(!databaseUrl)("stored w.tv reposts on PostgreSQL", () => {
     const copy = vi.spyOn(Api.prototype, "copyMessage").mockRejectedValueOnce({ error_code: 503 }).mockResolvedValue({ message_id: 401 });
     await prisma.asset.create({ data: { originalUrl: url, normalizedUrl: url, status: "stored", telegramChatId: "-100", telegramMessageId: 83 } });
     await pollWtvStreams();
-    const original = await prisma.chatPost.findFirstOrThrow({ where: { rawTwitchMessageId: `wtv:${id}` } });
+    const original = await prisma.chatPost.findFirstOrThrow({ where: { rawTwitchMessageId: `wtv:${login}:${id}` } });
     expect(original.publicRetryAt).not.toBeNull();
     if (scenario === "next broadcast") {
       await processPublicReposts();
@@ -297,7 +297,7 @@ describe.skipIf(!databaseUrl)("stored w.tv reposts on PostgreSQL", () => {
     expect(copy).not.toHaveBeenCalled();
     expect(await prisma.chatPost.findUniqueOrThrow({ where: { id: original.id } }))
       .toMatchObject({ streamSessionId: original.streamSessionId, skipTelegramPublic: true, publicRetryAt: null });
-    expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: `wtv:${id}` } })).toBe(1);
+    expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: `wtv:${login}:${id}` } })).toBe(1);
   }, 15_000);
 
   it.each([false, true])("keeps a w.tv retry while a Twitch send is unconfirmed (previous delivery %s)", async previousDelivery => {

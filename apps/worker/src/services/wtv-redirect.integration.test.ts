@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const databaseUrl = process.env.TWITCH_CHAT_TEST_DATABASE_URL;
 const { lookup, sendPhoto } = vi.hoisted(() => ({ lookup: vi.fn(), sendPhoto: vi.fn() }));
@@ -38,6 +38,10 @@ describe.skipIf(!databaseUrl)("w.tv redirect recovery on PostgreSQL", () => {
     vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", "");
     vi.stubEnv("ALLOW_PRIVATE_MEDIA_HOSTS", "");
     streamerId = (await db.streamer.create({ data: { login, twitchUserId: login, displayName: login } })).id;
+  });
+
+  beforeEach(async () => {
+    await db.streamer.update({ where: { id: streamerId }, data: { platform: "wtv", twitchUserId: `wtv:${login}` } });
   });
 
   afterEach(async () => {
@@ -79,7 +83,10 @@ describe.skipIf(!databaseUrl)("w.tv redirect recovery on PostgreSQL", () => {
 
   it.each(["w.tv 503", "Twitch 503", "existing pin"])("stores the photo after a .jpg redirects to Postimages (%s)", async scenario => {
     const { message, session, received } = await startPhotoMessage();
-    if (scenario === "Twitch 503") message.twitchMessageId = "twitch-photo";
+    if (scenario === "Twitch 503") {
+      message.twitchMessageId = "twitch-photo";
+      await db.streamer.update({ where: { id: streamerId }, data: { platform: "twitch", twitchUserId: login } });
+    }
     const where = { sessionId_messageId_sourceUrl: { sessionId: session.id, messageId: message.twitchMessageId, sourceUrl: short } };
     if (scenario === "existing pin") await db.wtvRedirect.create({ data: { ...where.sessionId_messageId_sourceUrl, targetUrl: first } });
     let unavailable = true;

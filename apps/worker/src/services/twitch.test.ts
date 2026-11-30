@@ -130,7 +130,7 @@ describe("twitch stream session grace", () => {
       expect(prismaMock.streamer.upsert).toHaveBeenCalledTimes(2);
       const expired = prismaMock.streamSession.updateMany.mock.calls.filter(([args]) => args.data.status === "ended");
       expect(expired).toHaveLength(5);
-      for (const [args] of expired) expect(args.where.streamer).toEqual({ login: { in: ["streamer"] }, NOT: { twitchUserId: { startsWith: "wtv:" } } });
+      for (const [args] of expired) expect(args.where.streamer).toEqual({ platform: "twitch", login: { in: ["streamer"] } });
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();

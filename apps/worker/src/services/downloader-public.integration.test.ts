@@ -48,7 +48,7 @@ describe.skipIf(!databaseUrl)("public copies of w.tv downloads on PostgreSQL", (
     await promisify(execFile)("pnpm", ["-w", "db:migrate"]);
     const { prisma } = await import("../prisma.js");
     const session = await prisma.streamSession.create({ data: {
-      streamer: { create: { login, displayName: login, twitchUserId: `wtv:${login}` } }, startedAt: new Date(Date.now() - 60_000),
+      streamer: { create: { platform: "wtv", login, displayName: login, twitchUserId: `wtv:${login}` } }, startedAt: new Date(Date.now() - 60_000),
     } });
     sessionId = session.id;
   }, 30_000);

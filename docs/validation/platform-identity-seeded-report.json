@@ -1,0 +1,50 @@
+{
+  "generatedAt": "2026-11-30T19:32:00.001Z",
+  "readOnly": true,
+  "note": "Evidence can flag mixed sources; it cannot reconstruct account IDs overwritten by old login upserts. No history is reassigned.",
+  "configuredLoginOverlaps": [
+    "mixed"
+  ],
+  "legacyOwnershipReview": [
+    {
+      "streamerId": "legacy-mixed",
+      "login": "mixed",
+      "externalId": "wtv:300",
+      "platform": "wtv",
+      "sessionCount": 1,
+      "evidencePlatforms": [
+        "twitch"
+      ],
+      "reasons": [
+        "past-login-upserts-cannot-prove-historical-account-owner",
+        "history-source-disagrees-with-current-account"
+      ]
+    },
+    {
+      "streamerId": "legacy-twitch",
+      "login": "shared",
+      "externalId": "100",
+      "platform": "twitch",
+      "sessionCount": 1,
+      "evidencePlatforms": [
+        "twitch"
+      ],
+      "reasons": [
+        "past-login-upserts-cannot-prove-historical-account-owner"
+      ]
+    },
+    {
+      "streamerId": "legacy-wtv",
+      "login": "wtv_old",
+      "externalId": "wtv:200",
+      "platform": "wtv",
+      "sessionCount": 1,
+      "evidencePlatforms": [
+        "wtv"
+      ],
+      "reasons": [
+        "past-login-upserts-cannot-prove-historical-account-owner"
+      ]
+    }
+  ]
+}

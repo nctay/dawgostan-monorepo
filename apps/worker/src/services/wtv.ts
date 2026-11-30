@@ -7,7 +7,7 @@ import { ingestChatMessage } from "./twitch.js";
 import { isWithinOfflineGrace, offlineGraceMs } from "./stream-grace.js";
 import { isSupportedMediaCandidateUrl } from "./redirect-resolver.js";
 import { logServiceAlert } from "../alert-log.js";
-import { claimWtvMessages, prepareWtvMessage } from "./wtv-short-links.js";
+import { claimWtvMessages, prepareWtvMessage, scopeWtvMessageIds } from "./wtv-short-links.js";
 import { runPolls } from "../polling.js";
 
 type WtvProfileResponse = {
@@ -119,7 +119,7 @@ async function pollWtvChannel(configuredChannel: string, recentMessageIds: Map<s
 async function expireAfterFailedPoll(channel: string) {
   const id = resolvedChannelIds.get(channel) ?? (isUuid(channel) ? channel : undefined);
   const stored = await prisma.streamer.findFirst({
-    where: id ? { twitchUserId: `wtv:${id}` } : { login: channel, twitchUserId: { startsWith: "wtv:" } },
+    where: { platform: "wtv", ...(id ? { twitchUserId: `wtv:${id}` } : { login: channel }) },
     select: { login: true, twitchUserId: true },
   });
   if (!stored) return;
@@ -155,10 +155,10 @@ async function pollResolvedChannel(login: string, channelId: string, recentMessa
 
   if (!channel.live || !liveStream) {
     await prisma.streamer.updateMany({
-      where: { login },
+      where: { platform: "wtv", twitchUserId: `wtv:${channelId}` },
       data: { lastStatus: "offline", lastCheckedAt: new Date() },
     });
-    const streamer = { twitchUserId: `wtv:${channelId}` };
+    const streamer = { platform: "wtv" as const, twitchUserId: `wtv:${channelId}` };
     const sessionUpdate = await prisma.streamSession.updateMany({
       where: { streamer, status: "live", endedAt: null }, data: { endedAt: new Date() },
     });
@@ -179,8 +179,9 @@ async function upsertLiveStreamer(channel: WtvChannel, stream: WtvStream) {
   const startedAt = parseDate(stream.startedAt);
   const wtvStreamId = `wtv:${stream.streamId}`;
   const streamer = await prisma.streamer.upsert({
-    where: { login },
+    where: { platform_twitchUserId: { platform: "wtv", twitchUserId: `wtv:${channel.channelId}` } },
     create: {
+      platform: "wtv",
       twitchUserId: `wtv:${channel.channelId}`,
       login,
       displayName: channel.name,
@@ -188,7 +189,7 @@ async function upsertLiveStreamer(channel: WtvChannel, stream: WtvStream) {
       lastCheckedAt: new Date(),
     },
     update: {
-      twitchUserId: `wtv:${channel.channelId}`,
+      login,
       displayName: channel.name,
       lastStatus: "online",
       lastCheckedAt: new Date(),
@@ -243,10 +244,11 @@ async function ingestRecentMessages(login: string, channelId: string, session: {
   }
 
   // The API can edit a message without changing its ID. Only identical page entries are cached.
-  const page = [...body.messages].reverse().map(message => ({
-    message, id: `wtv:${message.messageId}`,
+  const scopedIds = await scopeWtvMessageIds(`wtv:${channelId}`, body.messages.map(message => message.messageId));
+  const page = body.messages.map((message, index) => ({
+    message, id: scopedIds[index]!,
     signature: JSON.stringify([session.id, message.type, message.content, message.sender?.nickname, message.sender?.userId, message.createdAt]),
-  })).filter(entry => recentMessageIds.get(entry.id) !== entry.signature);
+  })).reverse().filter(entry => recentMessageIds.get(entry.id) !== entry.signature);
   const ids = [...new Set(page.map(entry => entry.id))];
   const privateIds = page.filter(({ message }) => hasSkipTelegramPublicTag(cleanWtvMessageText(message.content ?? ""))).map(entry => entry.id);
   if (privateIds.length) {
@@ -331,7 +333,7 @@ async function ingestRecentMessages(login: string, channelId: string, session: {
     const { id, signature, payload, urls } = entry;
     if (recentMessageIds.get(id) === signature) continue;
     if (!deadline.aborted) {
-      await ingestChatMessage({ streamerLogin: login, wtvSessionId: session.id, twitchMessageId: id,
+      await ingestChatMessage({ platform: "wtv", streamerLogin: login, wtvSessionId: session.id, twitchMessageId: id,
         wtvCandidateUrls: urls, signal: deadline, ...payload });
     }
     if (deadline.aborted && !staged) {
@@ -395,7 +397,7 @@ async function retryMessages(login: string, messages: WtvPendingMessage[], deadl
     if (deadline.aborted) break;
     try {
       await ingestChatMessage({
-        streamerLogin: login, wtvSessionId: message.sessionId, twitchMessageId: message.messageId,
+        platform: "wtv", streamerLogin: login, wtvSessionId: message.sessionId, twitchMessageId: message.messageId,
         authorName: message.authorName, authorTwitchId: message.authorTwitchId ?? undefined, skipTelegramPublic: message.skipTelegramPublic,
         messageText: message.messageText, postedAt: message.postedAt, wtvCandidateUrls: message.sourceUrls, signal: deadline,
       });
@@ -450,7 +452,7 @@ async function fetchWtvJson<T>(url: string, refererChannel: string, deadline: Ab
 async function expireChannelGrace(channelId: string, checkedAt: number): Promise<void> {
   const cutoff = new Date(checkedAt - offlineGraceMs);
   await prisma.streamSession.updateMany({
-    where: { streamer: { twitchUserId: `wtv:${channelId}` }, status: "live", endedAt: { lt: cutoff } }, data: { status: "ended" },
+    where: { streamer: { platform: "wtv", twitchUserId: `wtv:${channelId}` }, status: "live", endedAt: { lt: cutoff } }, data: { status: "ended" },
   });
 }
 
@@ -458,9 +460,9 @@ async function cleanupUnconfiguredSessions(): Promise<void> {
   const cutoff = new Date(Date.now() - offlineGraceMs);
   const ids = [...new Set([...wtvChannels.filter(isUuid), ...resolvedChannelIds.values()])].map(id => `wtv:${id}`);
   await prisma.streamSession.updateMany({
-    where: { status: "live", endedAt: { lt: cutoff }, streamer: { NOT: { OR: [
-      { twitchUserId: { startsWith: "wtv:" }, OR: [{ login: { in: wtvChannels } }, { twitchUserId: { in: ids } }] },
-      { NOT: { twitchUserId: { startsWith: "wtv:" } }, login: { in: twitchChannels } },
+    where: { status: "live", endedAt: { lt: cutoff }, streamer: { platform: { in: ["twitch", "wtv"] }, NOT: { OR: [
+      { platform: "wtv", OR: [{ login: { in: wtvChannels } }, { twitchUserId: { in: ids } }] },
+      { platform: "twitch", login: { in: twitchChannels } },
     ] } } }, data: { status: "ended" },
   });
   // Old chat pages are ineligible after their original session ends.

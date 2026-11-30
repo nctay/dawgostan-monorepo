@@ -5,6 +5,30 @@ import { isShortLinkUrl, isSupportedMediaCandidateUrl, resolveShortLink, type Re
 
 type Message = { authorName: string; authorTwitchId?: string; messageText: string; postedAt: Date; skipTelegramPublic?: boolean };
 
+// Keep legacy IDs only when that history belongs to this W.tv account.
+export async function scopeWtvMessageIds(externalId: string, messageIds: string[]): Promise<string[]> {
+  const prefix = `${externalId}:`;
+  const legacyIds = messageIds.filter(id => !id.startsWith(prefix)).map(id => id.startsWith("wtv:") ? id : `wtv:${id}`);
+  if (!legacyIds.length) return messageIds;
+  const rows = await prisma.$queryRaw<Array<{ messageId: string }>>`
+    WITH history AS (
+      SELECT "messageId", "sessionId" FROM wtv_message_owners WHERE "messageId" = ANY(${legacyIds}::text[])
+      UNION ALL SELECT "messageId", "sessionId" FROM wtv_pending_messages WHERE "messageId" = ANY(${legacyIds}::text[])
+      UNION ALL SELECT "rawTwitchMessageId", "streamSessionId" FROM chat_posts WHERE "rawTwitchMessageId" = ANY(${legacyIds}::text[])
+    )
+    SELECT DISTINCT h."messageId" FROM history h
+    JOIN stream_sessions session ON session.id = h."sessionId"
+    JOIN streamers streamer ON streamer.id = session."streamerId"
+    WHERE streamer.platform = 'wtv' AND streamer."twitchUserId" = ${externalId}
+  `;
+  const legacy = new Set(rows.map(row => row.messageId));
+  return messageIds.map(id => {
+    if (id.startsWith(prefix)) return id;
+    const old = id.startsWith("wtv:") ? id : `wtv:${id}`;
+    return legacy.has(old) ? old : `${prefix}${old.slice(4)}`;
+  });
+}
+
 export async function lockWtvMessage(tx: Prisma.TransactionClient, messageId: string) {
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${messageId}, 0))`;
 }

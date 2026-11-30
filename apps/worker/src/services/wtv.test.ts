@@ -88,6 +88,7 @@ describe("w.tv polling", () => {
     prismaMock.streamer.upsert.mockResolvedValue({ id: "streamer-1", login: "kingkong_movie" });
     prismaMock.streamSession.findFirst.mockResolvedValue(null);
     prismaMock.streamSession.create.mockResolvedValue({ id: "session-1" });
+    prismaMock.$queryRaw.mockResolvedValue([]);
     prismaMock.$transaction.mockImplementation(async run => run(prismaMock));
     prismaMock.wtvMessageOwner.findMany.mockImplementation(async ({ where }) => typeof where.sessionId === "string"
       ? where.messageId.in.map((messageId: string) => ({ messageId, skipTelegramPublic: false })) : []);
@@ -124,7 +125,7 @@ describe("w.tv polling", () => {
     expect(ingestChatMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
         streamerLogin: "kingkong_movie",
-        twitchMessageId: "wtv:msg-2",
+        twitchMessageId: "wtv:019df007-47ed-7366-b456-4debc5170fcd:msg-2",
         authorTwitchId: "wtv:viewer-2",
         authorName: "Viewer2",
         messageText: "look https://example.com/a.jpg",
@@ -132,7 +133,7 @@ describe("w.tv polling", () => {
     );
     expect(ingestChatMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        twitchMessageId: "wtv:msg-3",
+        twitchMessageId: "wtv:019df007-47ed-7366-b456-4debc5170fcd:msg-3",
         authorName: "HokusModerWW",
         messageText: "https://eblo.id/eLuDq7N",
       }),
@@ -149,7 +150,7 @@ describe("w.tv polling", () => {
     await pollWtvStreams();
     await pollWtvStreams();
 
-    expect(ingestChatMessageMock.mock.calls.map(([input]) => input.twitchMessageId)).toEqual(["wtv:first", "wtv:second"]);
+    expect(ingestChatMessageMock.mock.calls.map(([input]) => input.twitchMessageId)).toEqual(["wtv:019df007-47ed-7366-b456-4debc5170fcd:first", "wtv:019df007-47ed-7366-b456-4debc5170fcd:second"]);
   });
 
   it("looks up a page of plain chat in one batch and processes a later edit to a cached ID", async () => {
@@ -162,7 +163,7 @@ describe("w.tv polling", () => {
     messages = [message("42", "https://example.com/added.jpg")];
     await pollWtvStreams();
     expect(ingestChatMessageMock).toHaveBeenCalledOnce();
-    expect(ingestChatMessageMock.mock.calls[0]![0]).toMatchObject({ twitchMessageId: "wtv:42", messageText: "https://example.com/added.jpg" });
+    expect(ingestChatMessageMock.mock.calls[0]![0]).toMatchObject({ twitchMessageId: "wtv:019df007-47ed-7366-b456-4debc5170fcd:42", messageText: "https://example.com/added.jpg" });
   });
 
   it("polls a channel configured by nickname and UUID without overlapping session creation", async () => {
@@ -440,7 +441,7 @@ describe("w.tv polling", () => {
     await pollWtvStreams();
     await pollWtvStreams();
     await pollWtvStreams();
-    expect(ingestChatMessageMock.mock.calls.map(([input]) => input.twitchMessageId)).toEqual(["wtv:old", "wtv:new", "wtv:new"]);
+    expect(ingestChatMessageMock.mock.calls.map(([input]) => input.twitchMessageId)).toEqual(["wtv:019df007-47ed-7366-b456-4debc5170fcd:old", "wtv:019df007-47ed-7366-b456-4debc5170fcd:new", "wtv:019df007-47ed-7366-b456-4debc5170fcd:new"]);
   });
 });
 

@@ -20,6 +20,12 @@ model PublicBotUpdate {
   @@map("public_bot_updates")
 }
 
+enum StreamPlatform {
+  twitch
+  wtv
+  kick
+}
+
 enum StreamerStatus {
   unknown
   online
@@ -124,8 +130,9 @@ model ConversionRequest {
 
 model Streamer {
   id              String               @id @default(cuid())
-  twitchUserId    String               @unique
-  login           String               @unique
+  platform        StreamPlatform       @default(twitch)
+  twitchUserId    String
+  login           String
   displayName     String
   enabled         Boolean              @default(true)
   youtubeDisabledUntil DateTime?
@@ -137,6 +144,8 @@ model Streamer {
   chatMessages    TwitchChatMessage[]
   deletedMessages DeletedChatMessage[]
 
+  @@unique([platform, twitchUserId])
+  @@unique([platform, login])
   @@map("streamers")
 }
 

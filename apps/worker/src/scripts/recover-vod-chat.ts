@@ -98,7 +98,7 @@ async function main(): Promise<void> {
   const video = { ...page, comments: page.comments };
   const streamerLogin = video.owner.login.toLowerCase();
   const streamer = await prisma.streamer.upsert({
-    where: { login: streamerLogin },
+    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: video.owner.id } },
     create: {
       twitchUserId: video.owner.id,
       login: streamerLogin,
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
       lastCheckedAt: new Date(),
     },
     update: {
-      twitchUserId: video.owner.id,
+      login: streamerLogin,
       displayName: video.owner.displayName,
     },
   });

@@ -31,7 +31,7 @@ export const allowedUserIds = new Set(
 );
 
 export const privateStreamerLogins = new Set(
-  env.TELEGRAM_PRIVATE_STREAMER_LOGINS.split(",")
+  ["nctay", ...env.TELEGRAM_PRIVATE_STREAMER_LOGINS.split(",")]
     .map((login) => login.trim().toLowerCase())
     .filter(Boolean),
 );

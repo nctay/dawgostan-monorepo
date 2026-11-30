@@ -53,7 +53,7 @@ export const wtvChannels = env.WTV_CHANNELS.split(",")
   .filter(Boolean);
 
 export const privateStreamerLogins = new Set(
-  env.TELEGRAM_PRIVATE_STREAMER_LOGINS.split(",")
+  ["nctay", ...env.TELEGRAM_PRIVATE_STREAMER_LOGINS.split(",")]
     .map((login) => login.trim().toLowerCase())
     .filter(Boolean),
 );

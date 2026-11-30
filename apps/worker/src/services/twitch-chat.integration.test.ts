@@ -46,6 +46,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   beforeEach(async () => {
+    await db.streamer.update({ where: { id: streamerId }, data: { platform: "twitch", twitchUserId: login } });
     const session = await db.streamSession.create({
       data: { streamerId, startedAt: new Date(endedAt.getTime() - 3_600_000) },
     });
@@ -65,6 +66,10 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     if (streamerId) await db.streamer.delete({ where: { id: streamerId } });
     await db?.$disconnect();
   });
+
+  async function useWtvAccount() {
+    await db.streamer.update({ where: { id: streamerId }, data: { platform: "wtv", twitchUserId: `wtv:${login}` } });
+  }
 
   it("buffers live text in one statement and stops exactly thirty minutes after offline", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -97,11 +102,12 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("expires previously offline w.tv sessions during an outage and after configuration removal", async () => {
+    await useWtvAccount();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(+endedAt + 31 * 60_000);
     const removedLogin = `${login}_removed`;
     const previous = await db.streamer.findUniqueOrThrow({ where: { id: streamerId } });
-    const removed = await db.streamer.create({ data: { login: removedLogin, twitchUserId: `wtv:${removedLogin}`, displayName: removedLogin } });
+    const removed = await db.streamer.create({ data: { platform: "wtv", login: removedLogin, twitchUserId: `wtv:${removedLogin}`, displayName: removedLogin } });
     try {
       await db.streamer.update({ where: { id: streamerId }, data: { twitchUserId: `wtv:${login}` } });
       await db.streamSession.update({ where: { id: sessionId }, data: { endedAt } });
@@ -124,6 +130,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it.each(["w.tv", "Twitch", "Twitch EventSub"])("keeps one %s session on the second poll after a reconnect", async source => {
+    if (source === "w.tv") await useWtvAccount();
     const resumedAt = new Date(+endedAt + 10 * 60_000);
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(resumedAt);
@@ -165,6 +172,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("queues only media from the current w.tv session when the API replays chat history", async () => {
+    await useWtvAccount();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(endedAt);
     const { pollWtvStreams } = await import("./wtv.js");
@@ -221,6 +229,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it.each(["tag", "stored flag"])("restores the original context of a partially archived private w.tv message (%s)", async privacy => {
+    await useWtvAccount();
     const first = `${urlPrefix}first.jpg`;
     const second = `${urlPrefix}second.jpg`;
     const id = `wtv:${login}-partial`;
@@ -249,6 +258,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   }
 
   it.each(["archived", "pending"])("keeps a w.tv privacy edit through a 503 and restart (%s message)", async state => {
+    await useWtvAccount();
     const first = `${urlPrefix}first.jpg`;
     const short = "https://bit.ly/edited";
     const added = `${urlPrefix}added.jpg`;
@@ -277,6 +287,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("keeps an in-flight w.tv writer private and preserves newer pending URLs", async () => {
+    await useWtvAccount();
     const slow = "https://bit.ly/in-flight", extra = "https://bit.ly/later";
     const messageId = `wtv:${login}-racing`;
     const input = { streamerLogin: login, wtvSessionId: sessionId, twitchMessageId: messageId, authorName: "viewer", postedAt: endedAt };
@@ -309,6 +320,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("accepts a WTV message ID in only one of two concurrently observed broadcasts", async () => {
+    await useWtvAccount();
     const nextStart = new Date(+endedAt + 1_000);
     const next = await db.streamSession.create({ data: { streamerId, startedAt: nextStart } });
     const messageId = `wtv:${login}-concurrent-sessions`;
@@ -326,6 +338,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("restores missing w.tv URLs before filtering a replayed page", async () => {
+    await useWtvAccount();
     const ids = ["empty", "bot", "stale"];
     const oldSession = await db.streamSession.create({ data: { streamerId, startedAt: new Date(0), status: "ended" } });
     const oldUrl = `${urlPrefix}old.jpg`;
@@ -351,6 +364,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("ingests a fresh page when an older w.tv retry throws and the next page evicts it", async () => {
+    await useWtvAccount();
     const url = `${urlPrefix}fresh.jpg`;
     await db.wtvPendingMessage.create({ data: { sessionId, messageId: "wtv:broken-retry", authorName: "viewer", postedAt: endedAt,
       messageText: "https://bit.ly/broken", sourceUrls: ["https://bit.ly/broken"] } });
@@ -366,6 +380,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it.each(["a full page of newer messages", "an edited entry with the original ID"])("recovers a w.tv short link after restart and %s", async page => {
+    await useWtvAccount();
     const { pollWtvStreams } = await import("./wtv.js");
     const direct = `${urlPrefix}direct.jpg`;
     const pinned = `${urlPrefix}pinned.jpg`;
@@ -422,6 +437,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("keeps the fifth pending message private when the new page removes its tag and changes its author", async () => {
+    await useWtvAccount();
     let available = false;
     const originals = Array.from({ length: 5 }, (_, i) => ({
       messageId: `${login}-pending-${i}`, content: `!skip_tg https://bit.ly/backlog-${i}`, createdAt: endedAt,
@@ -440,7 +456,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     await (await import("./wtv.js")).pollWtvStreams();
     const pending = await db.wtvPendingMessage.findMany({ where: { sessionId }, orderBy: [{ lastAttemptAt: "asc" }, { messageId: "asc" }] });
     expect(pending).toHaveLength(5);
-    const fifth = originals.find(message => `wtv:${message.messageId}` === pending[4]!.messageId)!;
+    const fifth = originals.find(message => `wtv:${login}:${message.messageId}` === pending[4]!.messageId)!;
     messages = [{ ...fifth, content: fifth.content.replace("!skip_tg ", ""), sender: { nickname: "replacement", userId: "other" } }];
     available = true;
     vi.resetModules();
@@ -454,6 +470,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it.each(["page", "retry"])("stops short-link requests on shutdown during a w.tv %s and recovers the page after restart", async phase => {
+    await useWtvAccount();
     const stop = new AbortController();
     let restarted = false;
     const urls = ["https://bit.ly/slow", "https://bit.ly/sibling"];
@@ -499,6 +516,7 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
   });
 
   it("retries during grace and rejects a retired private ID with a new timestamp after restart", async () => {
+    await useWtvAccount();
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(endedAt);
     let live = true;
@@ -547,10 +565,11 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
       where: { streamSession: { streamerId }, streamSessionId: { not: sessionId } },
       select: { rawTwitchMessageId: true, skipTelegramPublic: true, downloadJobs: { select: { url: true } } },
     });
-    expect(posts).toEqual([{ rawTwitchMessageId: `wtv:${login}-fresh`, skipTelegramPublic: false, downloadJobs: [{ url: `${urlPrefix}fresh.jpg` }] }]);
+    expect(posts).toEqual([{ rawTwitchMessageId: `wtv:${login}:${login}-fresh`, skipTelegramPublic: false, downloadJobs: [{ url: `${urlPrefix}fresh.jpg` }] }]);
   });
 
   it.each(["extended", "direct alias", "single", "ambiguous"])("uses historical w.tv link evidence for a %s message", async scenario => {
+    await useWtvAccount();
     const { ingestChatMessage } = await import("./twitch.js");
     const messageId = `wtv:${login}-legacy-${scenario}`;
     const direct = `${urlPrefix}direct.jpg`;
