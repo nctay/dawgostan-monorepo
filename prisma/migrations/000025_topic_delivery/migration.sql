@@ -64,4 +64,3 @@ ALTER TABLE "topic_deliveries" ADD CONSTRAINT "topic_deliveries_chatPostId_fkey"
 
 -- AddForeignKey
 ALTER TABLE "topic_delivery_attempts" ADD CONSTRAINT "topic_delivery_attempts_deliveryId_fkey" FOREIGN KEY ("deliveryId") REFERENCES "topic_deliveries"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
