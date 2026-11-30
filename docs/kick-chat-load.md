@@ -7,7 +7,7 @@ Measured on the production VPS on 30 November 2026 using a separate short-lived 
 | Measurement | Result |
 | --- | --- |
 | Host | 2 CPUs, 3916 MiB RAM, 2642 MiB available at baseline |
-| Existing worker snapshot | 62.11 MiB RSS, Docker CPU 12.80% of one core |
+| Existing worker snapshot | Docker-reported container memory 62.11 MiB, CPU 12.80% of one core |
 | Kick transport | 1 outgoing Centrifugo socket, 4 accepted chatroom subscriptions |
 | Live sample | 299 messages in 60 seconds; 1 message contained a URL |
 | Incoming WS payload | 263778 bytes in the sample |
