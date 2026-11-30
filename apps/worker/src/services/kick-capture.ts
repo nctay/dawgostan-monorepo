@@ -70,7 +70,9 @@ export class KickCapture {
         return;
       }
       const streamId = `kick:${channel.live.id}`;
-      const inGrace = active?.endedAt && +channel.live.startedAt <= +active.endedAt + offlineGraceMs && +now <= +active.endedAt + offlineGraceMs;
+      // A reconnect can change live IDs between polls without a sampled offline status.
+      const graceFrom = active?.endedAt ?? old?.lastCheckedAt;
+      const inGrace = graceFrom && +channel.live.startedAt <= +graceFrom + offlineGraceMs && +now <= +graceFrom + offlineGraceMs;
       if (active && (!active.endedAt && active.twitchStreamId === streamId || inGrace)) {
         await tx.streamSession.update({ where: { id: active.id }, data: { endedAt: null, twitchStreamId: streamId, title: channel.live.title } });
       } else {
@@ -146,6 +148,7 @@ export class KickCapture {
     let cursor: string | undefined;
     let reached = false;
     let count = 0;
+    let reason = "page_limit";
     const cursors = new Set<string>();
     for (let page = 0; page < maxCatchupPages && !signal.aborted; page++) {
       const body = await historyApi.messages(state.channel.id, cursor);
@@ -156,18 +159,24 @@ export class KickCapture {
         if (!this.enqueue(state, message, true)) { await this.flush(); if (!this.enqueue(state, message, true)) throw new KickError("capture_backpressure"); }
       }
       await this.flush();
-      if (reached || !body.cursor || !body.messages.length) break;
+      if (reached) { reason = "watermark"; break; }
       // If the saved ID disappeared, stop only after crossing its time and report the gap.
-      if (watermark.lastMessageAt && body.messages.some(message => +message.created_at < +watermark.lastMessageAt!)) break;
-      if (cursors.has(body.cursor)) break;
+      if (watermark.lastMessageAt && body.messages.some(message => watermark.lastMessageId
+        ? +message.created_at < +watermark.lastMessageAt! : +message.created_at <= +watermark.lastMessageAt!)) {
+        reason = "time_boundary"; break;
+      }
+      if (!body.cursor || !body.messages.length) { reason = "exhausted"; break; }
+      if (cursors.has(body.cursor)) { reason = "repeated_cursor"; break; }
       cursors.add(body.cursor);
       cursor = body.cursor;
     }
     if (signal.aborted) throw new KickError("aborted");
-    if (watermark.lastMessageId && !reached) {
+    const gap = watermark.lastMessageId ? !reached : reason !== "time_boundary" && reason !== "exhausted";
+    const details = { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId, captureFrom: this.captureStartedAt.toISOString(), reason };
+    if (gap) {
       await prisma.kickCaptureChannel.update({ where: { channelId: state.channel.id }, data: { gapCount: { increment: 1 }, lastGapAt: new Date() } });
-      kickLog("catchup_gap", state.channel.login, { pages: count, watermarkReached: false });
-    } else kickLog("catchup_complete", state.channel.login, { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId, captureFrom: this.captureStartedAt.toISOString() });
+      kickLog("catchup_gap", state.channel.login, details);
+    } else kickLog("catchup_complete", state.channel.login, details);
     state.catchingUp = false;
     await this.flush();
   }

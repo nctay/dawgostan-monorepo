@@ -170,6 +170,36 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
     await until(async () => (await db.streamSession.findUniqueOrThrow({ where: { id: original.id } })).status === "ended");
   });
 
+  it("continues the original session when a short reconnect changes the live ID between successful polls", async () => {
+    start();
+    await until(async () => await db.streamSession.count({ where: { streamer: { login } } }) === 1);
+    const original = await db.streamSession.findFirstOrThrow({ where: { streamer: { login } } });
+    live = { id: 402, start_time: new Date().toISOString(), session_title: "Reconnect between polls" };
+    await until(async () => Boolean(await db.streamSession.findFirst({ where: { streamer: { login }, twitchStreamId: "kick:402" } })));
+    await stop();
+    expect(await db.streamSession.findMany({ where: { streamer: { login } } })).toEqual([
+      expect.objectContaining({ id: original.id, startedAt: original.startedAt, endedAt: null, status: "live", twitchStreamId: "kick:402" }),
+    ]);
+  });
+
+  it("starts another session when the prior successful live observation is beyond grace", async () => {
+    const checkedAt = new Date(Date.now() - 31 * 60_000);
+    const original = await db.streamSession.create({ data: {
+      streamer: { create: { platform: "kick", twitchUserId: "kick:101", login, displayName: login,
+        lastStatus: "online", lastCheckedAt: checkedAt } },
+      twitchStreamId: "kick:401", startedAt: new Date(+checkedAt - 60_000),
+    } });
+    const startedAt = new Date();
+    live = { id: 402, start_time: startedAt.toISOString(), session_title: "After long gap" };
+    start();
+    await until(async () => Boolean(await db.streamSession.findFirst({ where: { streamer: { login }, twitchStreamId: "kick:402" } })));
+    await stop();
+    expect(await db.streamSession.findMany({ where: { streamer: { login } }, orderBy: { startedAt: "asc" } })).toEqual([
+      expect.objectContaining({ id: original.id, status: "ended", startedAt: original.startedAt, endedAt: expect.any(Date) }),
+      expect.objectContaining({ status: "live", twitchStreamId: "kick:402", startedAt, endedAt: null }),
+    ]);
+  });
+
   it("treats a malformed HTTP200 and transport failure as unknown, bounds freshness and catches up after healing", async () => {
     timingOverride = { statusMaxAgeMs: 150 };
     const logs = vi.spyOn(console, "log");
@@ -298,6 +328,32 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
     await until(async () => (await db.kickCaptureChannel.findUnique({ where: { channelId: "101" } }))?.gapCount === 1);
     expect(historyRequests).toHaveLength(8);
     expect(logs.mock.calls.flat().join(" ")).toContain('"event":"catchup_gap"');
+  });
+
+  it.each([
+    { checkpoint: "fresh", reason: "page_limit", requests: 8 },
+    { checkpoint: "clamped", reason: "page_limit", requests: 8 },
+    { checkpoint: "fresh", reason: "repeated_cursor", requests: 2 },
+  ])("reports an activation catchup gap for a $checkpoint checkpoint at $reason", async ({ checkpoint, reason, requests }) => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    if (checkpoint === "clamped") await db.kickCaptureChannel.create({ data: {
+      channelId: "101", login, chatroomId: "301", lastMessageId: "pre-activation", lastMessageAt: new Date(Date.now() - 60_000),
+    } });
+    onSubscribe = () => {
+      pages = Array.from({ length: 10 }, (_, i) => ({
+        messages: [frame(`activation-${i}`, "plain", new Date(Date.now() + 10_000 - i * 500))], cursor: reason === "repeated_cursor" ? "1" : String(i + 1),
+      }));
+    };
+    start();
+    await until(() => logs.mock.calls.flat().some(line => /"event":"catchup_(?:complete|gap)"/.test(String(line))));
+    await stop();
+    expect(historyRequests).toHaveLength(requests);
+    expect(await db.kickCaptureChannel.findUniqueOrThrow({ where: { channelId: "101" } })).toMatchObject({
+      gapCount: 1, lastGapAt: expect.any(Date), lastMessageId: "activation-0",
+    });
+    expect(logs.mock.calls.flat().join(" ")).toContain('"event":"catchup_gap"');
+    expect(await db.kickChatInbox.count({ where: { messageId: "pre-activation" } })).toBe(0);
+    expect(logs.mock.calls.flat().join(" ")).toContain(`"reason":"${reason}"`);
   });
 
   it("does not start any network collector when no channels are configured", async () => {

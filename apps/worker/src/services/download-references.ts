@@ -14,12 +14,12 @@ export async function markStoredReferences(assetId: string, normalizedUrl: strin
 
   await prisma.$transaction([
     lockDownloadAssets(normalizedUrl, duplicateAssetIds),
-    // Each newly stored w.tv post carries its own delivery intent, including
+    // Each newly stored w.tv/Kick post carries its own delivery intent, including
     // eligible viewers who joined a download whose original sender opted out.
     prisma.$executeRaw`UPDATE chat_posts p
       SET "assetId" = a.id, status = 'stored',
           "publicRetryAt" = CASE WHEN ${Boolean(env.TELEGRAM_PUBLIC_CHANNEL_ID)}
-            AND (${recoverPublicDelivery} OR COALESCE(p."rawTwitchMessageId", p."twitchMessageId") LIKE 'wtv:%')
+            AND (${recoverPublicDelivery} OR s.platform = 'kick' OR COALESCE(p."rawTwitchMessageId", p."twitchMessageId") LIKE 'wtv:%')
             AND NOT p."skipTelegramPublic" AND a.visibility = 'public'
             AND a."telegramChatId" IS NOT NULL AND a."telegramMessageId" IS NOT NULL
             AND lower(s.login) <> ALL(${[...privateStreamerLogins]}::text[])
