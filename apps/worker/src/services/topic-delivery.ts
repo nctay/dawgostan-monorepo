@@ -36,9 +36,9 @@ export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
   const post = await allowedPost(prisma, chatPostId, assetId);
   if (!post) return null;
   return prisma.$transaction(async tx => {
-    const delivery = await tx.topicDelivery.upsert({
+    await tx.topicDelivery.createMany({ data: [{ scope, chatId, messageThreadId, chatPostId, assetId }], skipDuplicates: true });
+    const delivery = await tx.topicDelivery.findUniqueOrThrow({
       where: { scope_chatId_messageThreadId_assetId: { scope, chatId, messageThreadId, assetId } },
-      create: { scope, chatId, messageThreadId, chatPostId, assetId }, update: {},
     });
     // An unsent privacy cancellation must not consume a later permitted source's claim.
     if (delivery.status === "skipped") await tx.topicDelivery.updateMany({
@@ -130,7 +130,8 @@ async function reserveBatch(id: string) {
     }
     const attempt = await tx.topicDeliveryAttempt.create({ data: { deliveryId: id, fileOffset: delivery.nextFileOffset, itemCount, startedAt: now } });
     await tx.topicDeliveryGroup.update({ where: { chatId: delivery.chatId }, data: { nextSendAt: new Date(now.getTime() + 1100) } });
-    const caption = publicChannelCaption({ ...post, streamerLogin: post.streamSession.streamer.login, streamStartedAt: post.streamSession.startedAt });
+    const caption = publicChannelCaption({ ...post, streamerLogin: post.streamSession.streamer.login,
+      sourcePlatform: post.streamSession.streamer.platform, streamStartedAt: post.streamSession.startedAt });
     return { delivery, attempt, asset: post.asset, caption };
   });
 }

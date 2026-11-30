@@ -434,4 +434,40 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests[0]!.body.caption).toContain("#user_public_viewer");
   });
 
+
+  it("formats a Kick author's hashtag from the selected source account", async () => {
+    accept();
+    const post = await storedPost();
+    const { prisma } = await import("../prisma.js");
+    await prisma.streamer.update({ where: { id: post.streamSession.streamer.id }, data: { platform: "kick" } });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    await enqueueTopicDelivery({ scope: "event:alice", destination: { chatId: "-100300", messageThreadId: 11 }, chatPostId: post.id, assetId: post.assetId! });
+    await processTopicDeliveries();
+    expect(requests[0]!.body.caption).toBe(`#${post.streamSession.streamer.login}_stream #date_2026_11_30 #user_k_viewer`);
+  });
+
+  it("keeps a previously uncertain source pinned even after an operator confirms a 5xx request sent nothing", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const post = await storedPost();
+    const alternate = await storedPost();
+    await prisma.chatPost.update({ where: { id: alternate.id }, data: { assetId: post.assetId } });
+    serve.mockImplementationOnce(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push({ method: req.url!.split("/").pop()!, body: JSON.parse(body) });
+      res.writeHead(503, { "Content-Type": "text/plain" }).end("unavailable");
+    });
+    const { enqueueTopicDelivery, processTopicDeliveries, getTopicDelivery, resolveUnknownTopicDelivery } = await import("./topic-delivery.js");
+    const input = { scope: "event:alice", destination: { chatId: "-100300", messageThreadId: 11 }, assetId: post.assetId! };
+    const delivery = await enqueueTopicDelivery({ ...input, chatPostId: post.id });
+    await processTopicDeliveries();
+    expect(await getTopicDelivery(delivery!.id)).toMatchObject({ status: "unknown", hadUncertainOutcome: true });
+    await resolveUnknownTopicDelivery(delivery!.id, { outcome: "not_sent" });
+    await prisma.chatPost.update({ where: { id: post.id }, data: { skipTelegramPublic: true } });
+    await processTopicDeliveries();
+    expect(await enqueueTopicDelivery({ ...input, chatPostId: alternate.id })).toMatchObject({ status: "skipped", chatPostId: post.id, hadUncertainOutcome: true });
+    expect(requests).toHaveLength(1);
+  });
+
 });
