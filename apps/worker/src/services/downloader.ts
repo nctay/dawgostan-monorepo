@@ -191,6 +191,7 @@ async function processOneJob(): Promise<boolean> {
           normalizedUrl,
           sha256,
           streamerLogin: job.chatPost.streamSession.streamer.login,
+          sourcePlatform: job.chatPost.streamSession.streamer.platform,
           streamerDisplayName: job.chatPost.streamSession.streamer.displayName,
           streamStartedAt: job.chatPost.streamSession.startedAt,
           streamSessionId: job.chatPost.streamSession.id,
@@ -313,6 +314,7 @@ function mediaSource(rawUrl: string): string {
 function publicMetadata(job: NonNullable<Awaited<ReturnType<typeof claimDownloadJob>>>) {
   return {
     streamerLogin: job.chatPost.streamSession.streamer.login,
+    sourcePlatform: job.chatPost.streamSession.streamer.platform,
     streamStartedAt: job.chatPost.streamSession.startedAt,
     authorName: job.chatPost.authorName,
     messageText: job.chatPost.messageText,
