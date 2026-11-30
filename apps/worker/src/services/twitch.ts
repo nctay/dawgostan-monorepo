@@ -225,7 +225,10 @@ async function maintainChatConnection(): Promise<void> {
 
 async function rejoinMissingChatChannel(client: InstanceType<typeof tmi.Client>, channels: string[]): Promise<void> {
   const joined = new Set(client.getChannels().map((channel) => channel.replace(/^#/, "").toLowerCase()));
-  const missing = channels.find((channel) => !joined.has(channel));
+  const missingChannels = channels.filter((channel) => !joined.has(channel));
+  console.log(JSON.stringify({ component: "twitch-chat", event: "membership", configured: channels.length,
+    joined: channels.length - missingChannels.length, missing: missingChannels }));
+  const missing = missingChannels[0];
   if (!missing) return;
 
   try {
