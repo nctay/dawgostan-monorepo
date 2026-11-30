@@ -69,10 +69,20 @@ const wtvUserAgent =
 const wtvMessagePageSize = 100;
 const wtvRetryBatchSize = 4;
 const maxConcurrentChannelPolls = 4;
+let configuredTwitchChannels = twitchChannels;
+type RetainedWtvWindow = { externalId: string; startsAt: Date; endsAt: Date | null };
+let eventWtvWindows: RetainedWtvWindow[] = [];
 const recentMessageIdsByChannel = new Map(wtvChannels.map((channel) => [channel, new Map<string, string>()]));
 const activeChannelPolls = new Map<string, { kind: "poll" | "expiry"; done: Promise<void> }>();
 const failedPolls = new Map<string, number>();
 const resolvedChannelIds = new Map<string, string>();
+
+export function configureWtvSources(sources: { twitch: string[]; wtv: string[] }, retainedEventWindows: RetainedWtvWindow[] = []): void {
+  configuredTwitchChannels = sources.twitch;
+  eventWtvWindows = retainedEventWindows;
+  recentMessageIdsByChannel.clear();
+  for (const login of sources.wtv) recentMessageIdsByChannel.set(login, new Map());
+}
 
 export async function pollWtvStreams(signal?: AbortSignal): Promise<void> {
   const tasks = Array.from(recentMessageIdsByChannel, ([channel, recentMessageIds]) => ({
@@ -90,6 +100,37 @@ export async function pollWtvStreams(signal?: AbortSignal): Promise<void> {
   const channels = runPolls(tasks, maxConcurrentChannelPolls, signal);
   if (!signal) await channels;
   await Promise.all([channels, runPolls(cleanup, 1, signal)]);
+}
+
+function configuredWtvAccounts(): Prisma.StreamerWhereInput {
+  const channels = [...recentMessageIdsByChannel.keys()];
+  const ids = [...new Set([...channels.filter(isUuid), ...resolvedChannelIds.values()])].map(id => `wtv:${id}`);
+  return { platform: "wtv", OR: [{ login: { in: channels } }, { twitchUserId: { in: ids } }] };
+}
+
+function retiredEventMessages(): Prisma.WtvPendingMessageWhereInput {
+  return { session: { streamer: { NOT: configuredWtvAccounts() } }, OR: eventWtvWindows.map(window => ({
+    postedAt: { gte: window.startsAt, ...(window.endsAt ? { lt: window.endsAt } : {}) },
+    session: { streamer: { platform: "wtv", twitchUserId: window.externalId } },
+  })) };
+}
+
+/** Accepted retry payloads remain valid after their source collector is retired. */
+export async function processRetiredWtvMessages(signal?: AbortSignal): Promise<void> {
+  const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+  const messages = await prisma.wtvPendingMessage.findMany({
+    where: retiredEventMessages(),
+    include: { session: { include: { streamer: true } } },
+    orderBy: [{ lastAttemptAt: "asc" }, { messageId: "asc" }], take: wtvRetryBatchSize,
+  });
+  for (const message of messages) {
+    if (deadline.aborted) return;
+    const { session } = message, { streamer } = session;
+    await withChannelPoll(streamer.twitchUserId.slice(4), "poll", () => retryMessages(streamer.login, [message], deadline, {
+      streamerId: streamer.id, streamerExternalId: streamer.twitchUserId, streamSessionId: session.id,
+      startedAt: session.startedAt, youtubeDisabledUntil: streamer.youtubeDisabledUntil,
+    }));
+  }
 }
 
 async function pollWtvChannel(configuredChannel: string, recentMessageIds: Map<string, string>, signal?: AbortSignal): Promise<void> {
@@ -392,7 +433,7 @@ function pendingMessages(where: Prisma.WtvPendingMessageWhereInput) {
   return prisma.wtvPendingMessage.findMany({ where, orderBy: [{ lastAttemptAt: "asc" }, { messageId: "asc" }], take: wtvRetryBatchSize });
 }
 
-async function retryMessages(login: string, messages: WtvPendingMessage[], deadline: AbortSignal) {
+async function retryMessages(login: string, messages: WtvPendingMessage[], deadline: AbortSignal, acceptedContext?: Parameters<typeof ingestChatMessage>[1]) {
   for (const message of messages) {
     if (deadline.aborted) break;
     try {
@@ -400,7 +441,7 @@ async function retryMessages(login: string, messages: WtvPendingMessage[], deadl
         platform: "wtv", streamerLogin: login, wtvSessionId: message.sessionId, twitchMessageId: message.messageId,
         authorName: message.authorName, authorTwitchId: message.authorTwitchId ?? undefined, skipTelegramPublic: message.skipTelegramPublic,
         messageText: message.messageText, postedAt: message.postedAt, wtvCandidateUrls: message.sourceUrls, signal: deadline,
-      });
+      }, acceptedContext);
     } catch (error) {
       logServiceAlert({ code: "wtv_retry_failed", title: "Не удалось обработать сообщение WTV", component: "wtv",
         context: `channel=${login} message=${message.messageId}`, error });
@@ -458,15 +499,17 @@ async function expireChannelGrace(channelId: string, checkedAt: number): Promise
 
 async function cleanupUnconfiguredSessions(): Promise<void> {
   const cutoff = new Date(Date.now() - offlineGraceMs);
-  const ids = [...new Set([...wtvChannels.filter(isUuid), ...resolvedChannelIds.values()])].map(id => `wtv:${id}`);
   await prisma.streamSession.updateMany({
     where: { status: "live", endedAt: { lt: cutoff }, streamer: { platform: { in: ["twitch", "wtv"] }, NOT: { OR: [
-      { platform: "wtv", OR: [{ login: { in: wtvChannels } }, { twitchUserId: { in: ids } }] },
-      { platform: "twitch", login: { in: twitchChannels } },
+      configuredWtvAccounts(),
+      { platform: "twitch", login: { in: configuredTwitchChannels } },
     ] } } }, data: { status: "ended" },
   });
-  // Old chat pages are ineligible after their original session ends.
-  const ended = { session: { status: "ended" as const } };
+  // Preserve only accepted messages inside a retired event binding's saved window.
+  const retained = eventWtvWindows.length ? await prisma.wtvPendingMessage.findMany({
+    where: retiredEventMessages(), select: { sessionId: true, messageId: true },
+  }) : [];
+  const ended = { session: { status: "ended" as const }, ...(retained.length ? { NOT: { OR: retained } } : {}) };
   await prisma.wtvPendingMessage.deleteMany({ where: ended });
   await prisma.wtvRedirect.deleteMany({ where: ended });
 }

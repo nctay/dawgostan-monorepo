@@ -477,3 +477,16 @@ model TopicDeliveryGroup {
 
   @@map("topic_delivery_groups")
 }
+
+model ArchiveEvent {
+  id        String   @id
+  name      String
+  chatId    String
+  startsAt  DateTime?
+  endsAt    DateTime?
+  roster    Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("archive_events")
+}

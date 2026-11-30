@@ -10,7 +10,8 @@
     "recover:vod-chat": "node dist/scripts/recover-vod-chat.js",
     "lint": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "event": "node dist/scripts/configure-event.js"
   },
   "dependencies": {
     "@dawgostan/core": "workspace:*",

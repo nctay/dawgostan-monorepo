@@ -42,6 +42,10 @@ jobs:
         env:
           PUBLIC_BOT_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
           TWITCH_CHAT_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
+          PLATFORM_IDENTITY_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
+          KICK_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
+          TOPIC_DELIVERY_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
+          EVENT_ROUTING_TEST_DATABASE_URL: postgresql://postgres:archive_test@localhost:${{ job.services.postgres.ports[5432] }}/archive_test
       - run: pnpm build
 
   deploy:

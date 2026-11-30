@@ -5,6 +5,7 @@ type PollTask = {
   code: string;
   component: string;
   title: string;
+  intervalMs?: number;
 };
 
 // Each slot takes the oldest eligible source. A source goes back to the end of
@@ -28,14 +29,14 @@ export async function runPolls(tasks: PollTask[], slots: number, signal?: AbortS
         });
         if (signal?.aborted) return;
       }
-      const { run, ...alert } = entry.task;
+      const { run, intervalMs = 5_000, ...alert } = entry.task;
       try {
         await run(signal);
       } catch (error) {
         if (!signal?.aborted) logServiceAlert({ ...alert, error });
       }
       if (signal) {
-        entry.nextAt = performance.now() + 5_000;
+        entry.nextAt = performance.now() + intervalMs;
         queue.push(entry);
       }
     }

@@ -1,0 +1,240 @@
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import type { BotConfig, Context } from "grammy";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+const transport = vi.hoisted(() => ({ apiRoot: "" }));
+vi.mock("grammy", async importOriginal => {
+  const original = await importOriginal<typeof import("grammy")>();
+  return { ...original, Bot: class extends original.Bot {
+    constructor(token: string, options?: BotConfig<Context>) {
+      super(token, { ...options, client: { ...options?.client, apiRoot: transport.apiRoot } });
+    }
+  } };
+});
+// Match the existing downloader integration seam; ImageMagick itself is checked by media-processing tests.
+vi.mock("@dawgostan/media-processing", async importOriginal => ({
+  ...await importOriginal<typeof import("@dawgostan/media-processing")>(),
+  normalizePhotoForTelegram: async (filePath: string, mimeType: string) => ({ filePath, mimeType }),
+}));
+const databaseUrl = process.env.EVENT_ROUTING_TEST_DATABASE_URL;
+describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
+  const schema = `event_routing_${randomUUID().replaceAll("-", "")}`;
+  const fixture = new URL(databaseUrl ?? "postgresql://localhost/test");
+  fixture.searchParams.set("schema", schema);
+  const requests: Record<string, unknown>[] = [];
+  let uploads = 0;
+  let onUpload: (() => Promise<void>) | undefined;
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url!.endsWith("/sendPhoto")) {
+      uploads++;
+      await onUpload?.();
+      res.end(JSON.stringify({ ok: true, result: { message_id: 42, date: 0, chat: { id: -100, type: "channel", title: "storage" },
+        photo: [{ file_id: "photo", file_unique_id: "unique", width: 1, height: 1 }] } }));
+      return;
+    }
+    requests.push(JSON.parse(body));
+    res.end(JSON.stringify({ ok: true, result: { message_id: requests.length * 100 } }));
+  });
+  const startsAt = new Date("2026-11-30T12:00:00Z"), endsAt = new Date("2026-11-30T13:00:00Z");
+  const roster = [
+    { id: "alice", name: "Alice", messageThreadId: 11, accounts: [
+      { platform: "twitch", externalId: "123", login: "alice" },
+      { platform: "kick", externalId: "kick:456", login: "alice" },
+    ] },
+    { id: "bob", name: "Bob", messageThreadId: 22, accounts: [{ platform: "wtv", externalId: "wtv:789", login: "bob" }] },
+  ];
+  beforeAll(async () => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP port");
+    transport.apiRoot = `http://127.0.0.1:${address.port}`;
+    vi.stubEnv("DATABASE_URL", fixture.href);
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
+    vi.stubEnv("TELEGRAM_STORAGE_CHAT_ID", "-100");
+    vi.stubEnv("ALLOW_PRIVATE_MEDIA_HOSTS", "true");
+    vi.stubEnv("MAX_PARALLEL_DOWNLOADS", "1");
+    vi.stubEnv("TELEGRAM_PRIVATE_STREAMER_LOGINS", "private_custom");
+    await promisify(execFile)("pnpm", ["-w", "db:migrate"]);
+  }, 30_000);
+  afterEach(async () => {
+    vi.useRealTimers();
+    const { prisma } = await import("../prisma.js");
+    await prisma.topicDelivery.deleteMany();
+    await prisma.topicDeliveryGroup.deleteMany();
+    await prisma.archiveEvent.deleteMany();
+    await prisma.blockedMedia.deleteMany();
+    await prisma.streamer.deleteMany();
+    await prisma.asset.deleteMany();
+    requests.length = 0; uploads = 0; onUpload = undefined;
+    vi.unstubAllGlobals();
+  });
+  afterAll(async () => {
+    const { prisma } = await import("../prisma.js");
+    await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await prisma.$disconnect();
+    server.closeAllConnections(); server.close(); vi.unstubAllEnvs();
+  });
+  async function event(override: { roster?: unknown; endsAt?: Date | null } = {}) {
+    const { prisma } = await import("../prisma.js");
+    return prisma.archiveEvent.create({ data: { id: "nasral", name: "NASRAL", chatId: "-100300", startsAt, endsAt,
+      roster: override.roster ?? roster, ...override } as Parameters<typeof prisma.archiveEvent.create>[0]["data"] });
+  }
+  async function post(options: { platform?: "twitch" | "wtv" | "kick"; externalId?: string; login?: string; assetId?: string; at?: Date; skip?: boolean; pending?: boolean } = {}) {
+    const { prisma } = await import("../prisma.js");
+    const id = randomUUID(), url = `https://media.example/${id}.jpg`;
+    const platform = options.platform ?? "twitch", externalId = options.externalId ?? "123", login = options.login ?? "alice";
+    const streamer = await prisma.streamer.upsert({ where: { platform_twitchUserId: { platform, twitchUserId: externalId } },
+      create: { platform, twitchUserId: externalId, login, displayName: login }, update: {} });
+    const session = await prisma.streamSession.create({ data: { streamerId: streamer.id, startedAt: new Date("2026-11-30T10:00:00Z"), status: "ended", endedAt: endsAt } });
+    return prisma.chatPost.create({ data: { streamSession: { connect: { id: session.id } }, authorName: "viewer", messageText: `${url} hello`, originalUrl: url, normalizedUrl: url,
+      postedAt: options.at ?? new Date("2026-11-30T12:30:00Z"), status: options.pending ? "pending" : "stored", skipTelegramPublic: options.skip ?? false,
+      ...(options.assetId ? { asset: { connect: { id: options.assetId } } } : { asset: { create: { originalUrl: url, normalizedUrl: url,
+        status: "stored" as const, mediaType: "image" as const, telegramChatId: "-100", telegramMessageId: 42, telegramFileId: "photo",
+        publicTelegramConfirmedAt: new Date(),
+      } } }),
+    } });
+  }
+  async function deliver() {
+    const { processTopicDeliveries } = await import("./topic-delivery.js");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    for (let i = 0; i < 10; i++) { await processTopicDeliveries(); vi.setSystemTime(Date.now() + 1101); }
+  }
+  it("routes two platforms into one participant topic and the same stored asset into another topic once across restart", async () => {
+    await event();
+    const alice = await post();
+    await post({ platform: "kick", externalId: "kick:456", assetId: alice.assetId! });
+    await post({ platform: "wtv", externalId: "wtv:789", login: "bob", assetId: alice.assetId! });
+    const { processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await deliver();
+    expect(requests.map(request => request.message_thread_id)).toEqual([11, 22]);
+    expect(requests[0]!.caption).toMatch(/#alice_stream.*#user_viewer: hello$/);
+    const { prisma } = await import("../prisma.js");
+    await prisma.$disconnect(); vi.resetModules();
+    await (await import("./event-routing.js")).processEventRouting(); await deliver();
+    expect(requests).toHaveLength(2);
+  });
+  it("routes every public reference joining a private source's single download, stored URL and hash reuse", async () => {
+    await event();
+    const { prisma } = await import("../prisma.js");
+    for (const options of [{ login: "nctay", externalId: "999" }, {}, { platform: "wtv" as const, externalId: "wtv:789", login: "bob" }]) {
+      const seed = await post(options);
+      await prisma.streamSession.update({ where: { id: seed.streamSessionId }, data: { status: "live", endedAt: null } });
+      await prisma.chatPost.delete({ where: { id: seed.id } });
+    }
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAACklEQVQI12NoAAAAggCB3UNq9AAAAABJRU5ErkJggg==", "base64");
+    vi.stubGlobal("fetch", async () => new Response(png, { headers: { "content-type": "image/png" } }));
+    const { ingestChatMessage } = await import("./twitch.js");
+    const ingest = (login: string, platform: "twitch" | "wtv", id: string, url: string) => ingestChatMessage({ platform,
+      streamerLogin: login, twitchMessageId: id, authorName: id, messageText: `${url} ${id}`, postedAt: new Date("2026-11-30T12:30:00Z") });
+    const url = "https://media.example/shared.png";
+    await ingest("nctay", "twitch", "private", url);
+    onUpload = async () => {
+      await ingest("alice", "twitch", "alice-viewer", url);
+      await ingest("bob", "wtv", "bob-viewer", url);
+    };
+    const { processDownloadQueue, waitForDownloadQueue } = await import("./downloader.js");
+    processDownloadQueue(); await waitForDownloadQueue();
+    const { processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await deliver();
+    expect(uploads).toBe(1);
+    expect(requests.map(request => request.message_thread_id)).toEqual([11, 22]);
+    expect(requests.map(request => request.caption)).toEqual([
+      expect.stringContaining("#user_alice_viewer: alice-viewer"), expect.stringContaining("#user_bob_viewer: bob-viewer"),
+    ]);
+    await ingest("alice", "twitch", "already-stored", url);
+    await ingest("bob", "wtv", "hash-alias", "https://media.example/alias.png");
+    processDownloadQueue(); await waitForDownloadQueue();
+    await processEventRouting(); await deliver();
+    expect(uploads).toBe(1);
+    expect(requests).toHaveLength(2);
+    const accepted = await prisma.chatPost.findMany({ where: { normalizedUrl: { in: [url, "https://media.example/alias.png"] } } });
+    expect(new Set(accepted.map(item => item.assetId)).size).toBe(1);
+    expect(accepted.every(item => item.status === "stored")).toBe(true);
+  }, 15_000);
+
+  it("uses original postedAt with inclusive start, exclusive stop and drains a late completion after stop", async () => {
+    await event();
+    const before = await post({ at: new Date(+startsAt - 1) });
+    const included = await post({ at: startsAt });
+    const last = await post({ at: new Date(+endsAt - 1), pending: true });
+    const after = await post({ at: endsAt });
+    await post({ platform: "twitch", login: "impostor", externalId: "321" });
+    const { processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await deliver();
+    expect(requests).toHaveLength(1);
+    const { prisma } = await import("../prisma.js");
+    await prisma.chatPost.update({ where: { id: last.id }, data: { status: "stored" } });
+    await processEventRouting(); await deliver();
+    expect(requests).toHaveLength(2);
+    expect((await prisma.topicDelivery.findMany()).map(item => item.chatPostId).sort()).toEqual([included.id, last.id].sort());
+    expect([before.assetId, after.assetId]).not.toContain((await prisma.topicDelivery.findFirst())!.assetId);
+  });
+
+  it("filters private and opted-out references before choosing a caption and reassigns only a never-sent cancellation", async () => {
+    await event({ roster: [{ id: "alice", name: "Alice", messageThreadId: 11, accounts: [
+      { platform: "twitch", externalId: "123", login: "alice" }, { platform: "kick", externalId: "kick:456", login: "alice" },
+      { platform: "twitch", externalId: "999", login: "nctay" }, { platform: "twitch", externalId: "998", login: "private_custom" },
+    ] }] });
+    const original = await post({ skip: true, at: startsAt });
+    await post({ login: "nctay", externalId: "999", assetId: original.assetId!, at: startsAt });
+    await post({ login: "private_custom", externalId: "998", assetId: original.assetId!, at: startsAt });
+    const allowed = await post({ platform: "kick", externalId: "kick:456", assetId: original.assetId! });
+    const { processEventRouting } = await import("./event-routing.js");
+    const { processTopicDeliveries } = await import("./topic-delivery.js");
+    const { prisma } = await import("../prisma.js");
+    await processEventRouting();
+    await prisma.chatPost.update({ where: { id: allowed.id }, data: { skipTelegramPublic: true } });
+    await processTopicDeliveries();
+    expect(requests).toHaveLength(0);
+    const replacement = await post({ assetId: original.assetId! });
+    await processEventRouting(); await deliver();
+    expect(requests).toHaveLength(1);
+    expect((await prisma.topicDelivery.findFirstOrThrow()).chatPostId).toBe(replacement.id);
+  });
+
+  it.each(["hidden", "deleted", "blocked-url", "blocked-hash"])("does not route %s media", async kind => {
+    await event();
+    const source = await post();
+    const { prisma } = await import("../prisma.js");
+    if (kind === "hidden") await prisma.asset.update({ where: { id: source.assetId! }, data: { visibility: "hidden" } });
+    if (kind === "deleted") await prisma.asset.update({ where: { id: source.assetId! }, data: { deletedAt: new Date() } });
+    if (kind === "blocked-url") await prisma.blockedMedia.create({ data: { normalizedUrl: source.normalizedUrl, reason: "operator" } });
+    if (kind === "blocked-hash") {
+      await prisma.asset.update({ where: { id: source.assetId! }, data: { sha256s: ["album-part"] } });
+      await prisma.blockedMedia.create({ data: { sha256: "album-part", reason: "operator" } });
+    }
+    await (await import("./event-routing.js")).processEventRouting(); await deliver();
+    expect(requests).toEqual([]);
+  });
+
+  it("drains accepted W.tv work after its event-only collector is removed and the session has ended", async () => {
+    await event();
+    const source = await post({ platform: "wtv", externalId: "wtv:789", login: "bob" });
+    const { prisma } = await import("../prisma.js");
+    for (const [messageId, postedAt] of [["wtv:789:accepted", new Date("2026-11-30T12:30:00Z")],
+      ["wtv:789:before", new Date(+startsAt - 1)], ["wtv:789:after", endsAt]] as const) {
+      await prisma.wtvPendingMessage.create({ data: { sessionId: source.streamSessionId, messageId,
+        sourceUrls: [source.normalizedUrl], authorName: "pending-viewer", messageText: `${source.normalizedUrl} accepted`, postedAt } });
+      await prisma.wtvRedirect.create({ data: { sessionId: source.streamSessionId, messageId, sourceUrl: "https://bit.ly/accepted", targetUrl: source.normalizedUrl } });
+    }
+    await prisma.chatPost.delete({ where: { id: source.id } });
+    const wtv = await import("./wtv.js");
+    wtv.configureWtvSources({ twitch: ["baseline"], wtv: [] }, [{ externalId: "wtv:789", startsAt, endsAt }]);
+    await wtv.pollWtvStreams();
+    expect(await prisma.wtvPendingMessage.count()).toBe(1);
+    expect(await prisma.wtvRedirect.count()).toBe(1);
+    await wtv.processRetiredWtvMessages();
+    await (await import("./event-routing.js")).processEventRouting(); await deliver();
+    expect(requests.map(request => request.message_thread_id)).toEqual([22]);
+    expect(requests[0]!.caption).toMatch(/#user_pending_viewer: accepted$/);
+    expect(await prisma.wtvPendingMessage.count()).toBe(0);
+  });
+
+});

@@ -825,8 +825,12 @@ async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Pro
   }
 }
 
+let configuredTwitchChannels: string[] | undefined;
+export function setTwitchChannels(channels: string[]): void {
+  configuredTwitchChannels = [...new Set(channels)];
+}
 function channelLogins(): string[] {
-  return env.TWITCH_CHANNELS.split(",")
+  return configuredTwitchChannels ?? env.TWITCH_CHANNELS.split(",")
     .map((login) => login.trim().toLowerCase().replace(/^#+/, ""))
     .filter(Boolean);
 }

@@ -1,13 +1,21 @@
-import { cleanupExpiredChatMessages, ensureChatConnected, ensureEventSubConnected, pollTwitchStreams, stopTwitchConnections } from "./services/twitch.js";
-import { runKickCollector } from "./services/kick.js";
+import { cleanupExpiredChatMessages, ensureChatConnected, ensureEventSubConnected, pollTwitchStreams, stopTwitchConnections, setTwitchChannels } from "./services/twitch.js";
+import { runKickCollector, processKickInbox } from "./services/kick.js";
 import { logServiceAlert } from "./alert-log.js";
-import { pollWtvStreams } from "./services/wtv.js";
+import { pollWtvStreams, configureWtvSources, processRetiredWtvMessages } from "./services/wtv.js";
 import { processDownloadQueue, recoverInterruptedDownloadJobs, waitForDownloadQueue } from "./services/downloader.js";
 import { prisma } from "./prisma.js";
 import { runPolls } from "./polling.js";
 import { processPublicReposts } from "./services/public-reposts.js";
+import { processEventRouting } from "./services/event-routing.js";
+import { processTopicDeliveries } from "./services/topic-delivery.js";
+import { planCollectorSources, eventWtvWindows } from "./services/event-sources.js";
+import { twitchChannels, wtvChannels, kickChannels } from "./env.js";
 
 const tasks = [
+  { run: processRetiredWtvMessages, intervalMs: 1000, code: "wtv_retired_queue_failed", title: "Не удалось обработать сохранённые ссылки WTV", component: "wtv" },
+  { run: processEventRouting, intervalMs: 1000, code: "event_routing_failed", title: "Маршрутизация ивента остановилась", component: "telegram" },
+  { run: processTopicDeliveries, intervalMs: 1000, code: "topic_delivery_failed", title: "Доставка в темы остановилась", component: "telegram" },
+  { run: (signal?: AbortSignal) => processKickInbox(signal ?? new AbortController().signal), intervalMs: 1000, code: "kick_inbox_failed", title: "Не удалось обработать сохранённый Kick-чат", component: "kick" },
   { run: processPublicReposts, code: "public_repost_failed", title: "Не удалось обработать повторную публикацию", component: "telegram" },
   { run: processDownloadQueue, code: "download_queue_failed", title: "Очередь загрузок остановилась", component: "downloader" },
   { run: ensureEventSubConnected, code: "twitch_eventsub_socket_failed", title: "Соединение Twitch EventSub прервано", component: "twitch-eventsub" },
@@ -17,13 +25,18 @@ const tasks = [
 ];
 
 export async function runWorker(signal: AbortSignal): Promise<void> {
+  const events = await prisma.archiveEvent.findMany();
+  const sources = planCollectorSources(events, { twitch: twitchChannels, wtv: wtvChannels, kick: kickChannels });
+  setTwitchChannels(sources.twitch);
+  configureWtvSources(sources, eventWtvWindows(events));
+  console.log(JSON.stringify({ component: "worker", event: "collector_sources", ...sources }));
   await recoverInterruptedDownloadJobs();
   let stopped = Promise.resolve();
   const stop = () => { stopped = stopTwitchConnections(); };
   if (signal.aborted) stop();
   else signal.addEventListener("abort", stop, { once: true });
   await Promise.all([runPolls(tasks, tasks.length, signal), pollWtvStreams(signal),
-    runKickCollector(signal).catch(error => {
+    runKickCollector(signal, { channels: sources.kick }).catch(error => {
       if (!signal.aborted) logServiceAlert({ code: "kick_collector_failed", title: "Сбор Kick остановился", component: "kick", error });
     }),
   ]);
