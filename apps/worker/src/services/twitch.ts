@@ -758,6 +758,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       if (wtvMessageId || input.platform === "kick") continue; // The post transaction queued its public copy.
       await publishStoredTelegramMedia(result.asset, {
         streamerLogin: input.streamerLogin,
+        sourcePlatform: input.platform,
         streamStartedAt: context.startedAt,
         authorName: input.authorName,
         messageText: input.messageText,

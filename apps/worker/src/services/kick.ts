@@ -4,6 +4,8 @@ import { prisma } from "../prisma.js";
 import { kickChannels } from "../env.js";
 import { KickApi, KickError, kickDelay, kickLog, kickMessageSchema } from "./kick-api.js";
 import { KickCapture } from "./kick-capture.js";
+import { processKickInbox } from "./kick-inbox.js";
+export { processKickInbox } from "./kick-inbox.js";
 
 type Timing = { flushMs: number; pollMs: number; reconnectMs: number; commandTimeoutMs: number; statusMaxAgeMs: number };
 type CollectorOptions = { channels?: string[]; fetch?: typeof fetch;
@@ -12,13 +14,15 @@ const defaults: Timing = { flushMs: 100, pollMs: 30_000, reconnectMs: 1000, comm
 
 // One collector owns one multiplexed socket. Its callback only validates, filters and enqueues.
 export async function runKickCollector(signal: AbortSignal, options: CollectorOptions = {}): Promise<void> {
+  const captureStartedAt = new Date();
   const channels = [...new Set(options.channels ?? kickChannels)];
   if (!channels.length || signal.aborted) return;
   const timing = { ...defaults, ...options.timing };
   const api = new KickApi(options.fetch ?? fetch, signal);
   let socket: WebSocket | undefined;
   const interrupt = () => { socket?.terminate(); };
-  const capture = new KickCapture(channels, api, timing.statusMaxAgeMs, interrupt);
+  const capture = new KickCapture(channels, api, timing.statusMaxAgeMs, interrupt, captureStartedAt);
+  kickLog("capture_started", undefined, { captureFrom: captureStartedAt.toISOString() });
   const freeze = () => { for (const state of capture.states.values()) state.catchingUp = true; };
   const stop = () => { freeze(); interrupt(); };
   signal.addEventListener("abort", stop, { once: true });
@@ -200,7 +204,7 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
       connectionLoop(),
       repeat(() => capture.poll(signal), timing.pollMs, "status_database_failed"),
       repeat(async () => { try { await capture.flush(); } catch { freeze(); interrupt(); await kickDelay(timing.reconnectMs, signal); throw new KickError("capture_failed"); } }, timing.flushMs, "capture_failed"),
-      repeat(() => capture.consume(signal), timing.flushMs, "inbox_failed"),
+      repeat(() => processKickInbox(signal), timing.flushMs, "inbox_failed"),
     ]);
   } finally {
     signal.removeEventListener("abort", stop);

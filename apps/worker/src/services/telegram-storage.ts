@@ -64,6 +64,7 @@ export type StoreMediaMetadata = {
   normalizedUrl: string;
   sha256: string;
   streamerLogin: string;
+  sourcePlatform?: "twitch" | "wtv" | "kick";
   streamerDisplayName: string;
   streamStartedAt: Date;
   streamSessionId: string;
@@ -75,7 +76,7 @@ export type StoreMediaMetadata = {
   videoMetadata?: VideoMetadata;
 };
 
-export type PublicTelegramMediaMetadata = Pick<StoreMediaMetadata, "streamerLogin" | "streamStartedAt" | "authorName" | "messageText" | "skipTelegramPublic">;
+export type PublicTelegramMediaMetadata = Pick<StoreMediaMetadata, "streamerLogin" | "sourcePlatform" | "streamStartedAt" | "authorName" | "messageText" | "skipTelegramPublic">;
 
 function telegramBot(): Bot {
   if (!env.TELEGRAM_BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN is not configured");
@@ -414,7 +415,7 @@ export async function publishDeletedChatMessage(metadata: DeletedChatMessageMeta
 export function publicChannelCaption(metadata: PublicTelegramMediaMetadata): string {
   const streamerTag = hashtag(`${metadata.streamerLogin}_stream`);
   const dateTag = hashtag(`date_${formatStreamDateTag(metadata.streamStartedAt)}`);
-  const senderTag = hashtag(`user_${metadata.authorName}`);
+  const senderTag = hashtag(`user_${metadata.sourcePlatform === "kick" ? "k_" : ""}${metadata.authorName}`);
   const text = stripSkipTelegramPublicTag(stripUrls(metadata.messageText));
   const prefix = `${streamerTag} ${dateTag} ${senderTag}`;
   return truncate(text ? `${prefix}: ${text}` : prefix, 1000);

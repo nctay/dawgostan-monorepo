@@ -8,6 +8,7 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
   const login = `kick_${randomUUID().replaceAll("-", "")}`;
   let db: typeof import("../prisma.js").prisma;
   let run: typeof import("./kick.js").runKickCollector;
+  let processInbox: typeof import("./kick.js").processKickInbox;
   let server: WebSocketServer;
   let address: string;
   let live: unknown;
@@ -75,6 +76,7 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
     vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", "-200");
     db = (await import("../prisma.js")).prisma;
     run = (await import("./kick.js")).runKickCollector;
+    processInbox = (await import("./kick.js")).processKickInbox;
     server = new WebSocketServer({ port: 0 });
     await once(server, "listening");
     const bound = server.address();
@@ -193,8 +195,8 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
   });
 
   it("subscribes before cursor catchup and preserves the pre-disconnect opaque watermark despite newer live writes", async () => {
-    const oldAt = new Date(Date.now() - 10_000);
-    onSubscribe = socket => publish(socket, frame("z-old", "plain", oldAt));
+    let oldAt = new Date();
+    onSubscribe = socket => { oldAt = new Date(); publish(socket, frame("z-old", "plain", oldAt)); };
     start();
     await until(async () => (await db.kickCaptureChannel.findUnique({ where: { channelId: "101" } }))?.lastMessageId === "z-old");
     let release!: () => void;
@@ -286,11 +288,11 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
 
   it("records a bounded catchup gap rather than claiming complete replay", async () => {
     const logs = vi.spyOn(console, "log");
-    onSubscribe = socket => publish(socket, frame("missing-watermark", "plain", new Date(Date.now() - 60_000)));
+    onSubscribe = socket => publish(socket, frame("missing-watermark", "plain"));
     start();
     await until(async () => (await db.kickCaptureChannel.findUnique({ where: { channelId: "101" } }))?.lastMessageId === "missing-watermark");
     onSubscribe = () => {};
-    pages = Array.from({ length: 10 }, (_, i) => ({ messages: [frame(`page-${i}`, "plain", new Date(Date.now() - i * 1000))], cursor: String(i + 1) }));
+    pages = Array.from({ length: 10 }, (_, i) => ({ messages: [frame(`page-${i}`, "plain", new Date(Date.now() + 10_000 - i * 500))], cursor: String(i + 1) }));
     historyRequests = [];
     received.at(-1)!.terminate();
     await until(async () => (await db.kickCaptureChannel.findUnique({ where: { channelId: "101" } }))?.gapCount === 1);
@@ -335,12 +337,12 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
   it("recovers a burst beyond the bounded memory queue through REST without advancing past lost frames", async () => {
     const logs = vi.spyOn(console, "log").mockImplementation(() => {});
     const text = `https://example.com/${login}-burst.jpg`;
-    const messages = Array.from({ length: 300 }, (_, i) => frame(`burst-${i}`, text));
-    pages = [{ messages, cursor: null }];
     let sent = false;
     onSubscribe = socket => {
       if (sent) return;
       sent = true;
+      const messages = Array.from({ length: 300 }, (_, i) => frame(`burst-${i}`, text));
+      pages = [{ messages, cursor: null }];
       socket.send(messages.map(message => JSON.stringify({ push: { channel: "chatrooms.301.v2", pub: {
         data: { event: "App\\Events\\ChatMessageEvent", data: message },
       } } })).join("\n"));
@@ -426,6 +428,46 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
     } finally { release(); await blocker; }
     await running;
     expect(await db.kickChatInbox.count({ where: { messageId: { in: ["drain-first", "drain-second"] } } })).toBe(2);
+  });
+
+
+  it("starts at this boot despite an old watermark and history, while already durable work still drains", async () => {
+    const oldAt = new Date(Date.now() - 30_000);
+    const streamer = await db.streamer.create({ data: { platform: "kick", twitchUserId: "kick:101", login, displayName: login,
+      lastStatus: "online", lastCheckedAt: new Date(), sessions: { create: { twitchStreamId: "kick:401", startedAt: new Date(Date.now() - 60_000) } } }, include: { sessions: true } });
+    await db.kickCaptureChannel.create({ data: { channelId: "101", login, chatroomId: "301", lastMessageId: "old-watermark", lastMessageAt: oldAt } });
+    await db.kickChatInbox.create({ data: { channelId: "101", messageId: "already-durable", sessionId: streamer.sessions[0]!.id,
+      authorName: "original-viewer", messageText: `https://example.com/${login}-durable-before-boot.jpg`, postedAt: new Date(+oldAt + 1000) } });
+    onSubscribe = socket => {
+      pages = [{ messages: [frame("pre-boot", `https://example.com/${login}-historical.jpg`, oldAt),
+        frame("rest-race", `https://example.com/${login}-rest-race.jpg`)], cursor: "1" },
+        { messages: [frame("old-watermark", "plain", oldAt)], cursor: null }];
+      publish(socket, frame("old-ws", `https://example.com/${login}-historical.jpg`, oldAt));
+      publish(socket, frame("new-live", `https://example.com/${login}-new-live.jpg`));
+    };
+    start();
+    await until(async () => await db.chatPost.count({ where: { streamSession: { streamer: { login } } } }) >= 3);
+    await stop();
+    const posts = await db.chatPost.findMany({ where: { streamSession: { streamer: { login } } } });
+    expect(new Set(posts.map(post => post.rawTwitchMessageId))).toEqual(new Set(["kick:101:already-durable", "kick:101:rest-race", "kick:101:new-live"]));
+    expect(await db.kickChatInbox.count({ where: { messageId: "pre-boot" } })).toBe(0);
+    expect(await db.downloadJob.count({ where: { url: `https://example.com/${login}-historical.jpg` } })).toBe(0);
+    expect(historyRequests).toEqual([0]);
+  });
+
+  it("drains a captured inbox with no configured Kick roster and no socket", async () => {
+    const streamer = await db.streamer.create({ data: { platform: "kick", twitchUserId: "kick:101", login, displayName: login,
+      sessions: { create: { status: "ended", startedAt: new Date(Date.now() - 3_600_000), endedAt: new Date(Date.now() - 31 * 60_000) } } }, include: { sessions: true } });
+    await db.kickCaptureChannel.create({ data: { channelId: "101", login, chatroomId: "301" } });
+    await db.kickChatInbox.create({ data: { channelId: "101", messageId: "after-stop", sessionId: streamer.sessions[0]!.id,
+      authorName: "original-viewer", messageText: `https://example.com/${login}-after-stop.jpg`, postedAt: new Date(Date.now() - 40 * 60_000) } });
+    await run(new AbortController().signal, { channels: [], fetch: () => { throw new Error("Unexpected request"); },
+      openSocket: () => { throw new Error("Unexpected socket"); } });
+    await processInbox(new AbortController().signal);
+    expect((await db.kickChatInbox.findUniqueOrThrow({ where: { channelId_messageId: { channelId: "101", messageId: "after-stop" } } })).processedAt).not.toBeNull();
+    expect((await db.chatPost.findFirstOrThrow({ where: { rawTwitchMessageId: "kick:101:after-stop" } })).streamSessionId).toBe(streamer.sessions[0]!.id);
+    expect(await db.downloadJob.count({ where: { url: `https://example.com/${login}-after-stop.jpg` } })).toBe(1);
+    expect(received).toHaveLength(0);
   });
 
 });

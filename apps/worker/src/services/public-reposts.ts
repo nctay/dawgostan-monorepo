@@ -13,7 +13,7 @@ async function reserveBatch(id: string) {
     if (!locked.count) return;
     const post = await tx.chatPost.findUniqueOrThrow({
       where: { id },
-      include: { asset: true, streamSession: { select: { startedAt: true, streamer: { select: { login: true } } } } },
+      include: { asset: true, streamSession: { select: { startedAt: true, streamer: { select: { login: true, platform: true } } } } },
     });
     const { asset, streamSession, publicFileOffset: offset } = post;
     const streamerLogin = streamSession.streamer.login;
@@ -55,7 +55,7 @@ async function reserveBatch(id: string) {
       where: { id },
       data: { publicClaimedAt: claimedAt, publicFileOffset: next, publicRetryAt: more ? lease : null },
     });
-    const caption = publicChannelCaption({ ...post, streamerLogin, streamStartedAt: streamSession.startedAt });
+    const caption = publicChannelCaption({ ...post, sourcePlatform: streamSession.streamer.platform, streamerLogin, streamStartedAt: streamSession.startedAt });
     return { asset, caption, offset, more, where: { id, publicClaimedAt: claimedAt, publicFileOffset: next } };
   });
 }

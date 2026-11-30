@@ -170,6 +170,11 @@ jobs:
             docker image prune -af
             docker compose -f docker-compose.prod.yml pull worker bot nsfw-ensemble alloy
             docker compose -f docker-compose.prod.yml up -d postgres
+            mkdir -p private/backups
+            archive_backup_file="private/backups/pre-migration-$(date -u +%Y%m%dT%H%M%SZ).dump"
+            docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U archive -d archive -Fc > "$archive_backup_file"
+            test -s "$archive_backup_file"
+            docker compose -f docker-compose.prod.yml exec -T postgres pg_restore --list < "$archive_backup_file" > /dev/null
             docker compose -f docker-compose.prod.yml run --rm worker pnpm db:migrate
             docker compose -f docker-compose.prod.yml up -d --remove-orphans nsfw-ensemble worker bot alloy
             docker compose -f docker-compose.prod.yml ps

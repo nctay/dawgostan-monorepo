@@ -1,6 +1,5 @@
 import { extractUrls } from "@dawgostan/core";
 import { prisma } from "../prisma.js";
-import { ingestChatMessage } from "./twitch.js";
 import { isIgnoredChatAuthor, isIgnoredChatCommand, stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { isSupportedMediaCandidateUrl } from "./redirect-resolver.js";
 import { offlineGraceMs } from "./stream-grace.js";
@@ -17,9 +16,8 @@ export class KickCapture {
   private readonly candidates = new Map<string, Candidate>();
   private readonly latest = new Map<string, KickMessage>();
   private flushing?: Promise<void>;
-  private lastCleanupAt = 0;
   constructor(private readonly channels: string[], private readonly api: KickApi, private readonly statusMaxAgeMs: number,
-    private readonly recover: () => void) {}
+    private readonly recover: () => void, private readonly captureStartedAt: Date) {}
 
   async poll(signal: AbortSignal): Promise<void> {
     await Promise.all(this.channels.map(async login => {
@@ -83,6 +81,7 @@ export class KickCapture {
   }
 
   enqueue(state: ChannelState, message: KickMessage, history = false): boolean {
+    if (+message.created_at < +this.captureStartedAt) return true;
     if (Date.now() - state.checkedAt > this.statusMaxAgeMs) return true;
     if (+message.created_at > Date.now() + 60_000) throw new KickError("future_message");
     const candidate = !isIgnoredChatAuthor(message.sender.username) && !isIgnoredChatCommand(message.content) &&
@@ -140,6 +139,10 @@ export class KickCapture {
   }
 
   async catchup(state: ChannelState, watermark: { lastMessageId: string | null; lastMessageAt: Date | null }, signal: AbortSignal, historyApi = this.api): Promise<void> {
+    // A previous process watermark must not opt a cold start into historical recovery.
+    if (!watermark.lastMessageAt || +watermark.lastMessageAt < +this.captureStartedAt) {
+      watermark = { lastMessageId: null, lastMessageAt: this.captureStartedAt };
+    }
     let cursor: string | undefined;
     let reached = false;
     let count = 0;
@@ -164,37 +167,8 @@ export class KickCapture {
     if (watermark.lastMessageId && !reached) {
       await prisma.kickCaptureChannel.update({ where: { channelId: state.channel.id }, data: { gapCount: { increment: 1 }, lastGapAt: new Date() } });
       kickLog("catchup_gap", state.channel.login, { pages: count, watermarkReached: false });
-    } else kickLog("catchup_complete", state.channel.login, { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId });
+    } else kickLog("catchup_complete", state.channel.login, { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId, captureFrom: this.captureStartedAt.toISOString() });
     state.catchingUp = false;
     await this.flush();
-  }
-
-  async consume(signal: AbortSignal): Promise<void> {
-    const batch = await prisma.kickChatInbox.findMany({ where: { processedAt: null, nextAttemptAt: { lte: new Date() }, channel: { login: { in: this.channels } } },
-      orderBy: { capturedAt: "asc" }, take: 4, include: { session: { include: { streamer: true } } } });
-    for (const row of batch) {
-      if (signal.aborted) return;
-      try {
-        const result = await ingestChatMessage({ platform: "kick", streamerLogin: row.session.streamer.login,
-          streamerExternalId: row.session.streamer.twitchUserId, twitchMessageId: row.messageId,
-          authorName: row.authorName, authorTwitchId: row.authorId ?? undefined, messageText: row.messageText, postedAt: row.postedAt,
-          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) }, {
-          streamerId: row.session.streamerId, streamerExternalId: row.session.streamer.twitchUserId, streamSessionId: row.sessionId,
-          startedAt: row.session.startedAt, youtubeDisabledUntil: row.session.streamer.youtubeDisabledUntil,
-        });
-        if (signal.aborted) return;
-        await prisma.kickChatInbox.update({ where: { channelId_messageId: { channelId: row.channelId, messageId: row.messageId } },
-          data: result === "retry" ? { nextAttemptAt: new Date(Date.now() + 30_000) } : { processedAt: new Date() } });
-      } catch {
-        if (signal.aborted) return;
-        kickLog("inbox_retry", row.session.streamer.login);
-        await prisma.kickChatInbox.update({ where: { channelId_messageId: { channelId: row.channelId, messageId: row.messageId } },
-          data: { nextAttemptAt: new Date(Date.now() + 30_000) } });
-      }
-    }
-    if (Date.now() - this.lastCleanupAt > 3_600_000) {
-      await prisma.kickChatInbox.deleteMany({ where: { processedAt: { lt: new Date(Date.now() - 24 * 3_600_000) } } });
-      this.lastCleanupAt = Date.now();
-    }
   }
 }
