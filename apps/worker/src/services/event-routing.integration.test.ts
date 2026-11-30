@@ -214,7 +214,7 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     expect(requests).toEqual([]);
   });
 
-  it("drains accepted W.tv work after its event-only collector is removed and the session has ended", async () => {
+  it.each(["event-only", "baseline"])("drains accepted W.tv work after the %s source's session has ended", async collector => {
     await event();
     const source = await post({ platform: "wtv", externalId: "wtv:789", login: "bob" });
     const { prisma } = await import("../prisma.js");
@@ -225,8 +225,14 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
       await prisma.wtvRedirect.create({ data: { sessionId: source.streamSessionId, messageId, sourceUrl: "https://bit.ly/accepted", targetUrl: source.normalizedUrl } });
     }
     await prisma.chatPost.delete({ where: { id: source.id } });
+    vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/profiles/by-nickname/bob")) return Response.json({ profile: { userId: "789", nickname: "bob" } });
+      if (url.includes("/channels/789")) return Response.json({ channel: { channelId: "789", name: "bob", live: false } });
+      throw new Error(`Unexpected W.tv request: ${url}`);
+    });
     const wtv = await import("./wtv.js");
-    wtv.configureWtvSources({ twitch: ["baseline"], wtv: [] }, [{ externalId: "wtv:789", startsAt, endsAt }]);
+    wtv.configureWtvSources({ twitch: ["baseline"], wtv: collector === "baseline" ? ["bob"] : [] }, [{ externalId: "wtv:789", startsAt, endsAt }]);
     await wtv.pollWtvStreams();
     expect(await prisma.wtvPendingMessage.count()).toBe(1);
     expect(await prisma.wtvRedirect.count()).toBe(1);

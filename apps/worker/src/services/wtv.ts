@@ -108,18 +108,20 @@ function configuredWtvAccounts(): Prisma.StreamerWhereInput {
   return { platform: "wtv", OR: [{ login: { in: channels } }, { twitchUserId: { in: ids } }] };
 }
 
-function retiredEventMessages(): Prisma.WtvPendingMessageWhereInput {
-  return { session: { streamer: { NOT: configuredWtvAccounts() } }, OR: eventWtvWindows.map(window => ({
+function eventWindowMessages(): Prisma.WtvPendingMessageWhereInput {
+  return { OR: eventWtvWindows.map(window => ({
     postedAt: { gte: window.startsAt, ...(window.endsAt ? { lt: window.endsAt } : {}) },
     session: { streamer: { platform: "wtv", twitchUserId: window.externalId } },
   })) };
 }
 
-/** Accepted retry payloads remain valid after their source collector is retired. */
+/** Accepted retry payloads remain valid after their source collector or session is retired. */
 export async function processRetiredWtvMessages(signal?: AbortSignal): Promise<void> {
   const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
   const messages = await prisma.wtvPendingMessage.findMany({
-    where: retiredEventMessages(),
+    where: { ...eventWindowMessages(), session: { OR: [
+      { status: "ended" }, { streamer: { NOT: configuredWtvAccounts() } },
+    ] } },
     include: { session: { include: { streamer: true } } },
     orderBy: [{ lastAttemptAt: "asc" }, { messageId: "asc" }], take: wtvRetryBatchSize,
   });
@@ -505,9 +507,9 @@ async function cleanupUnconfiguredSessions(): Promise<void> {
       { platform: "twitch", login: { in: configuredTwitchChannels } },
     ] } } }, data: { status: "ended" },
   });
-  // Preserve only accepted messages inside a retired event binding's saved window.
+  // Preserve accepted event-window messages even when their source remains configured.
   const retained = eventWtvWindows.length ? await prisma.wtvPendingMessage.findMany({
-    where: retiredEventMessages(), select: { sessionId: true, messageId: true },
+    where: eventWindowMessages(), select: { sessionId: true, messageId: true },
   }) : [];
   const ended = { session: { status: "ended" as const }, ...(retained.length ? { NOT: { OR: retained } } : {}) };
   await prisma.wtvPendingMessage.deleteMany({ where: ended });
