@@ -325,35 +325,44 @@ async function sendStoredTelegramMedia(chatId: string, asset: TelegramStoredAsse
   return first;
 }
 
-export async function sendStoredTelegramMediaBatch(chatId: string, asset: TelegramStoredAsset, caption: string, offset: number): Promise<{ message_id: number }> {
+export async function sendStoredTelegramMediaBatch(
+  chatId: string, asset: TelegramStoredAsset, caption: string, offset: number,
+  options: { messageThreadId?: number; signal?: AbortSignal } = {},
+): Promise<{ message_id: number; message_ids?: number[] }> {
+  const topic = options.messageThreadId === undefined ? {} : { message_thread_id: options.messageThreadId };
+  // grammY types name its signal polyfill; Node supplies the same runtime abort API.
+  const signals: [] | [Parameters<Bot["api"]["sendPhoto"]>[3]] = options.signal ? [options.signal as Parameters<Bot["api"]["sendPhoto"]>[3]] : [];
   if (asset.telegramFileIds && asset.telegramFileIds.length > 1) {
     const batch = asset.telegramFileIds.slice(offset, offset + telegramMediaGroupMaxItems);
     const spoiler = asset.publicHasSpoiler ? { has_spoiler: true } : {};
     if (batch.length === 1) {
       return asset.telegramMediaTypes?.[offset] === "video"
-        ? telegramBot().api.sendVideo(chatId, batch[0]!, { caption, supports_streaming: true, ...spoiler })
-        : telegramBot().api.sendPhoto(chatId, batch[0]!, { caption, ...spoiler });
+        ? telegramBot().api.sendVideo(chatId, batch[0]!, { caption, supports_streaming: true, ...spoiler, ...topic }, ...signals)
+        : telegramBot().api.sendPhoto(chatId, batch[0]!, { caption, ...spoiler, ...topic }, ...signals);
     }
-    const sent = await telegramBot().api.sendMediaGroup(chatId, batch.map((fileId, index) => ({
+    const media = batch.map((fileId, index) => ({
       type: asset.telegramMediaTypes?.[offset + index] === "video" ? "video" as const : "photo" as const,
       media: fileId,
       ...(index === 0 ? { caption } : {}),
       ...spoiler,
-    })));
+    }));
+    const sent = options.messageThreadId !== undefined || options.signal
+      ? await telegramBot().api.sendMediaGroup(chatId, media, topic, ...signals)
+      : await telegramBot().api.sendMediaGroup(chatId, media);
     if (!sent[0]) throw new Error("Telegram did not return a public album message");
-    return sent[0];
+    return { message_id: sent[0].message_id, message_ids: sent.map(message => message.message_id) };
   }
   if (!asset.publicHasSpoiler) {
-    return telegramBot().api.copyMessage(chatId, asset.telegramChatId!, asset.telegramMessageId!, { caption });
+    return telegramBot().api.copyMessage(chatId, asset.telegramChatId!, asset.telegramMessageId!, { caption, ...topic }, ...signals);
   }
   if (!asset.telegramFileId) throw new Error("Stored Telegram media has no file_id for spoiler resend");
   if (asset.telegramIsAnimation || isGif(asset.mimeType ?? "")) {
-    return telegramBot().api.sendAnimation(chatId, asset.telegramFileId, { caption, has_spoiler: true });
+    return telegramBot().api.sendAnimation(chatId, asset.telegramFileId, { caption, has_spoiler: true, ...topic }, ...signals);
   }
   if (asset.mediaType === "image") {
-    return telegramBot().api.sendPhoto(chatId, asset.telegramFileId, { caption, has_spoiler: true });
+    return telegramBot().api.sendPhoto(chatId, asset.telegramFileId, { caption, has_spoiler: true, ...topic }, ...signals);
   }
-  return telegramBot().api.sendVideo(chatId, asset.telegramFileId, { caption, has_spoiler: true, supports_streaming: true });
+  return telegramBot().api.sendVideo(chatId, asset.telegramFileId, { caption, has_spoiler: true, supports_streaming: true, ...topic }, ...signals);
 }
 
 export type DeletedChatMessageMetadata = {

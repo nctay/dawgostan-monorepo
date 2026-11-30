@@ -1,0 +1,216 @@
+import type { Prisma } from "@prisma/client";
+import { privateStreamerLogins } from "../env.js";
+import { prisma } from "../prisma.js";
+import { logServiceAlert } from "../alert-log.js";
+import { publicChannelCaption, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
+
+type Destination = { chatId: string; messageThreadId: number };
+export type TopicDeliveryInput = { scope: string; destination: Destination; chatPostId: string; assetId: string };
+const postInclude = { asset: true, streamSession: { include: { streamer: true } } } satisfies Prisma.ChatPostInclude;
+type SourcePost = Prisma.ChatPostGetPayload<{ include: typeof postInclude }>;
+
+function eligible(post: SourcePost | null, assetId: string): post is SourcePost & { asset: NonNullable<SourcePost["asset"]> } {
+  return !!post && post.assetId === assetId && post.status === "stored" && !post.skipTelegramPublic &&
+    !privateStreamerLogins.has(post.streamSession.streamer.login.toLowerCase()) && !!post.asset &&
+    post.asset.status === "stored" && post.asset.visibility === "public" && post.asset.storageProvider === "telegram" &&
+    !!post.asset.telegramChatId && !!post.asset.telegramMessageId;
+}
+
+async function allowedPost(client: Prisma.TransactionClient, chatPostId: string, assetId: string) {
+  const post = await client.chatPost.findUnique({ where: { id: chatPostId }, include: postInclude });
+  if (!eligible(post, assetId) || post.asset.deletedAt) return null;
+  const hashes = [...post.asset.sha256s, ...(post.asset.sha256 ? [post.asset.sha256] : [])];
+  const blocked = await client.blockedMedia.findFirst({ where: { OR: [
+    { sourceAssetId: assetId }, { normalizedUrl: { in: [post.normalizedUrl, post.asset.normalizedUrl] } },
+    ...(hashes.length ? [{ sha256: { in: hashes } }] : []),
+  ] }, select: { id: true } });
+  return blocked ? null : post;
+}
+
+/** scope identifies the caller's deduplication boundary, e.g. `${eventId}:${participantId}`. */
+export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
+  const { scope, destination: { chatId, messageThreadId }, chatPostId, assetId } = input;
+  if (!scope.trim() || !/^-100\d+$/.test(chatId) || !Number.isSafeInteger(messageThreadId) || messageThreadId <= 0 || messageThreadId > 2_147_483_647) {
+    throw new Error("An explicit supergroup chat_id and positive message_thread_id are required");
+  }
+  const post = await allowedPost(prisma, chatPostId, assetId);
+  if (!post) return null;
+  return prisma.$transaction(async tx => {
+    const delivery = await tx.topicDelivery.upsert({
+      where: { scope_chatId_messageThreadId_assetId: { scope, chatId, messageThreadId, assetId } },
+      create: { scope, chatId, messageThreadId, chatPostId, assetId }, update: {},
+    });
+    // An unsent privacy cancellation must not consume a later permitted source's claim.
+    if (delivery.status === "skipped") await tx.topicDelivery.updateMany({
+      where: { id: delivery.id, status: "skipped", nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
+        attempts: { none: { status: { in: ["sending", "delivered", "unknown"] } } } },
+      data: { chatPostId, status: "pending", nextAttemptAt: new Date(), lastError: null },
+    });
+    return tx.topicDelivery.findUniqueOrThrow({ where: { id: delivery.id } });
+  });
+}
+
+export async function getTopicDelivery(id: string) {
+  return prisma.topicDelivery.findUnique({ where: { id }, include: { attempts: { orderBy: [{ startedAt: "asc" }, { id: "asc" }] } } });
+}
+
+/** Only a known refusal is retryable without reconciliation. */
+export async function retryTopicDelivery(id: string): Promise<boolean> {
+  const retried = await prisma.topicDelivery.updateMany({ where: { id, status: "failed" },
+    data: { status: "pending", nextAttemptAt: new Date(), lastError: null } });
+  return retried.count > 0;
+}
+
+/** Operator reconciliation only: Telegram cannot supply an idempotency key for a lost response. */
+export async function resolveUnknownTopicDelivery(id: string, result: { outcome: "sent"; messageIds: number[] } | { outcome: "not_sent" }): Promise<boolean> {
+  return prisma.$transaction(async tx => {
+    const claimed = await tx.topicDelivery.updateMany({ where: { id, status: "unknown" }, data: { status: "unknown" } });
+    if (!claimed.count) return false;
+    const delivery = await tx.topicDelivery.findUniqueOrThrow({ where: { id }, include: {
+      asset: { select: { telegramFileIds: true } }, attempts: { where: { status: "unknown" }, orderBy: { startedAt: "desc" }, take: 1 },
+    } });
+    const attempt = delivery.attempts[0];
+    if (!attempt || attempt.fileOffset !== delivery.nextFileOffset) throw new Error("No unresolved batch at the current file offset");
+    if (result.outcome === "not_sent") {
+      if (attempt.messageIds.length) throw new Error("This batch already contains confirmed messages; reconcile its full message IDs");
+      await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: new Date(), lastError: null } });
+      await tx.topicDeliveryAttempt.update({ where: { id: attempt.id }, data: { status: "failed", lastError: "Operator confirmed not sent", finishedAt: new Date() } });
+    } else {
+      const ids = result.messageIds;
+      if (ids.length !== attempt.itemCount || new Set(ids).size !== ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0) ||
+          attempt.messageIds.some(known => !ids.includes(known))) throw new Error("Supply every message ID of the uncertain batch, including previously confirmed IDs");
+      const next = delivery.nextFileOffset + attempt.itemCount;
+      const complete = next >= Math.max(delivery.asset.telegramFileIds.length, 1);
+      await tx.topicDelivery.update({ where: { id }, data: { status: complete ? "delivered" : "pending", nextFileOffset: next,
+        messageIds: { push: ids }, nextAttemptAt: complete ? null : new Date(), lastError: null } });
+      await tx.topicDeliveryAttempt.update({ where: { id: attempt.id }, data: { status: "delivered", messageIds: ids, lastError: null, finishedAt: new Date() } });
+    }
+    return true;
+  });
+}
+
+async function reserveBatch(id: string) {
+  return prisma.$transaction(async tx => {
+    const target = await tx.topicDelivery.findUnique({ where: { id }, select: { chatId: true } });
+    if (!target) return;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${target.chatId}))`;
+    const delivery = await tx.topicDelivery.findUnique({ where: { id } });
+    if (!delivery) return;
+    const now = new Date();
+    const claim = await tx.topicDelivery.updateMany({
+      where: { id, status: "pending", nextAttemptAt: { lte: now } }, data: { status: "sending", nextAttemptAt: null },
+    });
+    if (!claim.count) return;
+    const post = await allowedPost(tx, delivery.chatPostId, delivery.assetId);
+    if (!post) {
+      await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", lastError: "Source is no longer eligible for public delivery" } });
+      return;
+    }
+    const group = await tx.topicDeliveryGroup.upsert({ where: { chatId: delivery.chatId },
+      create: { chatId: delivery.chatId, nextSendAt: now }, update: {} });
+    if (group.nextSendAt > now) {
+      await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: group.nextSendAt } });
+      return;
+    }
+    const itemCount = Math.min(telegramMediaGroupMaxItems, Math.max(post.asset.telegramFileIds.length, 1) - delivery.nextFileOffset);
+    const recent = await tx.topicDeliveryAttempt.findMany({
+      where: { delivery: { chatId: delivery.chatId }, startedAt: { gt: new Date(now.getTime() - 60_000) } },
+      orderBy: { startedAt: "asc" }, select: { itemCount: true, startedAt: true },
+    });
+    let used = recent.reduce((total, attempt) => total + attempt.itemCount, 0);
+    if (used + itemCount > 20) {
+      let retryAt = now;
+      for (const attempt of recent) {
+        used -= attempt.itemCount;
+        retryAt = new Date(attempt.startedAt.getTime() + 60_001);
+        if (used + itemCount <= 20) break;
+      }
+      await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: retryAt } });
+      return;
+    }
+    const attempt = await tx.topicDeliveryAttempt.create({ data: { deliveryId: id, fileOffset: delivery.nextFileOffset, itemCount, startedAt: now } });
+    await tx.topicDeliveryGroup.update({ where: { chatId: delivery.chatId }, data: { nextSendAt: new Date(now.getTime() + 1100) } });
+    const caption = publicChannelCaption({ ...post, streamerLogin: post.streamSession.streamer.login, streamStartedAt: post.streamSession.startedAt });
+    return { delivery, attempt, asset: post.asset, caption };
+  });
+}
+
+async function recoverAbandonedBatches() {
+  const cutoff = new Date(Date.now() - 120_000);
+  const abandoned = await prisma.topicDelivery.findMany({ where: { status: "sending", attempts: { some: { status: "sending", startedAt: { lte: cutoff } } } }, select: { id: true } });
+  for (const { id } of abandoned) {
+    await prisma.$transaction(async tx => {
+      const lastError = "Worker stopped before recording the Telegram result";
+      const claimed = await tx.topicDelivery.updateMany({ where: { id, status: "sending", attempts: { some: { status: "sending", startedAt: { lte: cutoff } } } }, data: { status: "unknown", hadUncertainOutcome: true, nextAttemptAt: null, lastError } });
+      if (claimed.count) await tx.topicDeliveryAttempt.updateMany({ where: { deliveryId: id, status: "sending" }, data: { status: "unknown", finishedAt: new Date(), lastError } });
+    });
+  }
+}
+
+export async function processTopicDeliveries(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  await recoverAbandonedBatches();
+  while (!signal?.aborted) {
+    const candidate = await prisma.topicDelivery.findFirst({ where: { status: "pending", nextAttemptAt: { lte: new Date() } },
+      orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }, { id: "asc" }], select: { id: true } });
+    if (!candidate) return;
+    const batch = await reserveBatch(candidate.id);
+    if (!batch) continue;
+    const sendingWhere = { id: batch.delivery.id, status: "sending", attempts: { some: { id: batch.attempt.id, status: "sending" } } } satisfies Prisma.TopicDeliveryWhereInput;
+    if (signal?.aborted) {
+      await prisma.$transaction(async tx => {
+        const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: { status: "pending", nextAttemptAt: new Date() } });
+        if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "failed", lastError: "Cancelled before request", finishedAt: new Date() } });
+      });
+      return;
+    }
+    let messageIds: number[];
+    try {
+      const requestSignal = AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
+      const sent = await sendStoredTelegramMediaBatch(batch.delivery.chatId, batch.asset, batch.caption, batch.delivery.nextFileOffset,
+        { messageThreadId: batch.delivery.messageThreadId, signal: requestSignal });
+      messageIds = sent.message_ids ?? [sent.message_id];
+      if (messageIds.length !== batch.attempt.itemCount || new Set(messageIds).size !== messageIds.length || messageIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+        messageIds = [...new Set(messageIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+        await prisma.$transaction(async tx => {
+          const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: { status: "unknown", hadUncertainOutcome: true, lastError: "Incomplete Telegram acknowledgement" } });
+          if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "unknown", messageIds, finishedAt: new Date(), lastError: "Incomplete Telegram acknowledgement" } });
+        });
+        continue;
+      }
+    } catch (error) {
+      const api = error as { error_code?: number; parameters?: { retry_after?: number } } | null;
+      const definiteRefusal = !!api?.error_code && api.error_code >= 400 && api.error_code < 500;
+      const rateLimited = api?.error_code === 429;
+      const seconds = api?.parameters?.retry_after;
+      const retryAt = new Date(Date.now() + (typeof seconds === "number" && Number.isFinite(seconds) ? Math.max(1, seconds) : 30) * 1000);
+      const lastError = definiteRefusal ? `Telegram refused request (${api!.error_code})` : "Telegram result is uncertain";
+      await prisma.$transaction(async tx => {
+        if (rateLimited) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${batch.delivery.chatId}))`;
+        const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: {
+          status: rateLimited ? "pending" : definiteRefusal ? "failed" : "unknown", nextAttemptAt: rateLimited ? retryAt : null, lastError,
+          ...(!definiteRefusal ? { hadUncertainOutcome: true } : {}),
+        } });
+        if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: {
+          status: definiteRefusal ? "failed" : "unknown", lastError, finishedAt: new Date(),
+        } });
+        if (rateLimited) {
+          await tx.topicDeliveryGroup.updateMany({ where: { chatId: batch.delivery.chatId, nextSendAt: { lt: retryAt } }, data: { nextSendAt: retryAt } });
+        }
+      });
+      logServiceAlert({ code: rateLimited ? "topic_delivery_rate_limited" : definiteRefusal ? "topic_delivery_refused" : "topic_delivery_unknown",
+        component: "telegram", title: "Доставка в тему не подтверждена", error,
+        details: { deliveryId: batch.delivery.id, chatId: batch.delivery.chatId, messageThreadId: batch.delivery.messageThreadId, fileOffset: batch.attempt.fileOffset } });
+      continue;
+    }
+    const next = batch.delivery.nextFileOffset + batch.attempt.itemCount;
+    await prisma.$transaction(async tx => {
+      const complete = next >= Math.max(batch.asset.telegramFileIds.length, 1);
+      const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: {
+        status: complete ? "delivered" : "pending", nextFileOffset: next, messageIds: { push: messageIds },
+        nextAttemptAt: complete ? null : new Date(), lastError: null,
+      } });
+      if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "delivered", messageIds, finishedAt: new Date() } });
+    });
+  }
+}

@@ -234,6 +234,7 @@ model ChatPost {
   streamSession      StreamSession  @relation(fields: [streamSessionId], references: [id], onDelete: Cascade)
   asset              Asset?         @relation(fields: [assetId], references: [id], onDelete: SetNull)
   downloadJobs       DownloadJob[]
+  topicDeliveries    TopicDelivery[]
 
   @@index([streamSessionId, postedAt])
   @@index([assetId])
@@ -325,6 +326,7 @@ model Asset {
   posts                ChatPost[]
   jobs                 DownloadJob[]
   blockedMedia         BlockedMedia[]
+  topicDeliveries      TopicDelivery[]
 
   @@index([status])
   @@index([visibility])
@@ -414,4 +416,64 @@ model KickChatInbox {
   @@index([processedAt, nextAttemptAt])
   @@index([sessionId])
   @@map("kick_chat_inbox")
+}
+
+
+enum TopicDeliveryStatus {
+  pending
+  sending
+  delivered
+  failed
+  unknown
+  skipped
+}
+
+// scope is an explicit deduplication boundary, e.g. event ID plus participant ID.
+model TopicDelivery {
+  id               String              @id @default(cuid())
+  scope            String
+  chatId           String
+  messageThreadId  Int
+  assetId          String
+  chatPostId       String
+  status           TopicDeliveryStatus @default(pending)
+  nextAttemptAt    DateTime?           @default(now())
+  nextFileOffset   Int                 @default(0)
+  hadUncertainOutcome Boolean           @default(false)
+  messageIds       Int[]               @default([])
+  lastError        String?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  asset            Asset               @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  chatPost         ChatPost            @relation(fields: [chatPostId], references: [id], onDelete: Cascade)
+  attempts         TopicDeliveryAttempt[]
+
+  @@unique([scope, chatId, messageThreadId, assetId])
+  @@index([status, nextAttemptAt])
+  @@map("topic_deliveries")
+}
+
+model TopicDeliveryAttempt {
+  id          String              @id @default(cuid())
+  deliveryId  String
+  fileOffset  Int
+  itemCount   Int
+  status      TopicDeliveryStatus @default(sending)
+  messageIds  Int[]               @default([])
+  startedAt   DateTime            @default(now())
+  finishedAt  DateTime?
+  lastError   String?
+  delivery    TopicDelivery       @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+
+  @@index([deliveryId, startedAt])
+  @@index([startedAt])
+  @@map("topic_delivery_attempts")
+}
+
+// Pauses apply to the whole group, across topics and worker restarts.
+model TopicDeliveryGroup {
+  chatId      String   @id
+  nextSendAt  DateTime @default(now())
+
+  @@map("topic_delivery_groups")
 }
