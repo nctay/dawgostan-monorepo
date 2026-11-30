@@ -744,7 +744,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       streamSessionId: context.streamSessionId,
       twitchMessageId: input.twitchMessageId ? `${input.twitchMessageId}:${normalizedUrl}` : undefined,
       rawTwitchMessageId: input.twitchMessageId,
-      deferPublicCopy: Boolean(wtvMessageId && env.TELEGRAM_PUBLIC_CHANNEL_ID && !privateStreamerLogins.has(input.streamerLogin.toLowerCase())),
+      deferPublicCopy: Boolean((wtvMessageId || input.platform === "kick") && env.TELEGRAM_PUBLIC_CHANNEL_ID && !privateStreamerLogins.has(input.streamerLogin.toLowerCase())),
       authorTwitchId: input.authorTwitchId,
       authorName: input.authorName,
       messageText: input.messageText,
@@ -755,7 +755,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
     });
     if (result.outcome === "stored") {
       console.log(`[download] reused asset=${result.asset.id} chatPost=${result.postId}`);
-      if (wtvMessageId) continue; // The post transaction queued its public copy.
+      if (wtvMessageId || input.platform === "kick") continue; // The post transaction queued its public copy.
       await publishStoredTelegramMedia(result.asset, {
         streamerLogin: input.streamerLogin,
         streamStartedAt: context.startedAt,

@@ -2,11 +2,11 @@ import { afterEach, expect, it, vi } from "vitest";
 
 const fixtures = vi.hoisted(() => ({
   channels: ["slow", "fast", "third", "fourth", "fifth", "sixth"],
-  download: vi.fn(), recover: vi.fn(), drain: vi.fn(), disconnect: vi.fn(), twitch: vi.fn(), stopTwitch: vi.fn(),
+  download: vi.fn(), recover: vi.fn(), drain: vi.fn(), disconnect: vi.fn(), twitch: vi.fn(), stopTwitch: vi.fn(), kick: vi.fn(),
 }));
 vi.mock("./env.js", () => ({ wtvChannels: fixtures.channels, twitchChannels: [] }));
 vi.mock("./prisma.js", () => ({ prisma: {
-  $disconnect: fixtures.disconnect,
+  $disconnect: fixtures.disconnect, $queryRaw: async () => [],
   streamer: { upsert: async () => ({ id: "streamer" }) },
   streamSession: { findFirst: async () => null, create: async () => ({ id: "session" }), updateMany: async () => ({ count: 0 }) },
   chatPost: { findMany: async () => [] },
@@ -16,6 +16,7 @@ vi.mock("./services/twitch.js", () => ({
   pollTwitchStreams: fixtures.twitch, ensureChatConnected: async () => {}, ensureEventSubConnected: vi.fn(), cleanupExpiredChatMessages: async () => 0,
   stopTwitchConnections: fixtures.stopTwitch,
 }));
+vi.mock("./services/kick.js", () => ({ runKickCollector: fixtures.kick }));
 vi.mock("./services/public-reposts.js", () => ({ processPublicReposts: vi.fn() }));
 vi.mock("./services/downloader.js", () => ({
   processDownloadQueue: fixtures.download, recoverInterruptedDownloadJobs: fixtures.recover, waitForDownloadQueue: fixtures.drain,
@@ -42,6 +43,7 @@ it("picks up a queued download and polls neighbouring channels while Twitch and 
     if (ready) started.push(Date.now());
     ready = false;
   });
+  fixtures.kick.mockRejectedValueOnce(new Error("Kick unavailable"));
   fixtures.twitch.mockImplementation(() => new Promise(resolve => setTimeout(resolve, 12_000)));
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
@@ -73,6 +75,7 @@ it("picks up a queued download and polls neighbouring channels while Twitch and 
     expect(pageTimes).toEqual([1, 5_002, 10_003]);
     expect(slowStarts).toEqual([0]);
     expect(fixtures.twitch).toHaveBeenCalledTimes(1);
+    expect(fixtures.kick).toHaveBeenCalledOnce();
     expect(peak).toBe(4);
     expect(log.mock.calls.flat().filter(line => String(line).includes("channel=fast") && String(line).includes("messages=100/100"))).toHaveLength(1);
     stop.abort();

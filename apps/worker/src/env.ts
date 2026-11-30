@@ -11,6 +11,7 @@ export const env = z
     TWITCH_BOT_OAUTH: z.string().optional(),
     TWITCH_CHANNELS: z.string().default(""),
     WTV_CHANNELS: z.string().default(""),
+    KICK_CHANNELS: z.string().default(""),
     TELEGRAM_BOT_TOKEN: z.string().optional(),
     TELEGRAM_CONVERTER_BOT_TOKEN: z.string().optional(),
     TELEGRAM_CONVERTER_ALLOWED_USERNAMES: z.string().default(""),
@@ -75,4 +76,9 @@ function parseWtvChannel(channel: string): string {
     .replace(/^@/, "")
     .replace(/^\/+|\/+$/g, "")
     .toLowerCase();
+}
+
+export const kickChannels = [...new Set(env.KICK_CHANNELS.split(",").map(channel => channel.trim().toLowerCase()).filter(Boolean))];
+if (kickChannels.length > 32 || kickChannels.some(channel => !/^[a-z0-9_-]{1,128}$/.test(channel))) {
+  throw new Error("KICK_CHANNELS must contain at most 32 comma-separated Kick logins");
 }

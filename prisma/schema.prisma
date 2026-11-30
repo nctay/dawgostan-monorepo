@@ -158,6 +158,7 @@ model StreamSession {
   endedAt         DateTime?
   status          StreamSessionStatus  @default(live)
   streamer        Streamer             @relation(fields: [streamerId], references: [id], onDelete: Cascade)
+  kickChatInbox    KickChatInbox[]
   wtvMessageOwners WtvMessageOwner[]
   wtvRedirects    WtvRedirect[]
   wtvPendingMessages WtvPendingMessage[]
@@ -378,4 +379,39 @@ model AdminAuditLog {
   @@index([entityType, entityId])
   @@index([createdAt])
   @@map("admin_audit_log")
+}
+
+// Only URL candidates are retained; plain chat advances one batched channel watermark.
+model KickCaptureChannel {
+  channelId       String @id
+  login           String
+  chatroomId      String
+  lastMessageId   String?
+  lastMessageAt   DateTime?
+  gapCount        Int @default(0)
+  lastGapAt       DateTime?
+  updatedAt       DateTime @updatedAt
+  messages        KickChatInbox[]
+
+  @@map("kick_capture_channels")
+}
+
+model KickChatInbox {
+  channelId       String
+  messageId       String
+  sessionId       String
+  authorName      String
+  authorId        String?
+  messageText     String
+  postedAt        DateTime
+  capturedAt      DateTime @default(now())
+  nextAttemptAt   DateTime @default(now())
+  processedAt     DateTime?
+  channel         KickCaptureChannel @relation(fields: [channelId], references: [channelId], onDelete: Cascade)
+  session         StreamSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@id([channelId, messageId])
+  @@index([processedAt, nextAttemptAt])
+  @@index([sessionId])
+  @@map("kick_chat_inbox")
 }

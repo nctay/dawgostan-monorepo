@@ -1,4 +1,6 @@
 import { cleanupExpiredChatMessages, ensureChatConnected, ensureEventSubConnected, pollTwitchStreams, stopTwitchConnections } from "./services/twitch.js";
+import { runKickCollector } from "./services/kick.js";
+import { logServiceAlert } from "./alert-log.js";
 import { pollWtvStreams } from "./services/wtv.js";
 import { processDownloadQueue, recoverInterruptedDownloadJobs, waitForDownloadQueue } from "./services/downloader.js";
 import { prisma } from "./prisma.js";
@@ -20,7 +22,11 @@ export async function runWorker(signal: AbortSignal): Promise<void> {
   const stop = () => { stopped = stopTwitchConnections(); };
   if (signal.aborted) stop();
   else signal.addEventListener("abort", stop, { once: true });
-  await Promise.all([runPolls(tasks, tasks.length, signal), pollWtvStreams(signal)]);
+  await Promise.all([runPolls(tasks, tasks.length, signal), pollWtvStreams(signal),
+    runKickCollector(signal).catch(error => {
+      if (!signal.aborted) logServiceAlert({ code: "kick_collector_failed", title: "Сбор Kick остановился", component: "kick", error });
+    }),
+  ]);
   await stopped;
   await waitForDownloadQueue();
   await prisma.$disconnect();
