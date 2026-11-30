@@ -18,7 +18,7 @@ Measured on the production VPS on 30 November 2026 using a separate short-lived 
 
 The observed four-channel input fits this VPS comfortably. The synthetic result only measures JSON parsing and lightweight URL/author filtering. It excludes database work, URL resolution, downloads, ffmpeg, classification and Telegram. The probe RSS belongs to an entire additional Node process; it is not measured incremental memory inside the existing worker. This short sample does not establish a peak chat rate, long-run memory bound or uptime guarantee. Refresh was forced before token expiry; a soak crossing the actual guest-token TTL remains a launch check.
 
-Media throughput is a separate constraint. Keep receipt and durable persistence independent of resolution/download/Telegram, bound memory and use the existing download parallelism and disk/day budget. The shared Telegram group delivery queue must respect group-wide limits across topics (#11/#15); adding sockets does not increase Telegram capacity.
+Media throughput is a separate constraint. Keep receipt and durable persistence independent of resolution/download/Telegram, bound memory and use the existing download parallelism and disk/day budget. The [Telegram FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this) documents a 20-message-per-minute bot limit in a group. The shared group delivery queue must respect that budget across topics and handle `retry_after` (#11/#15); adding sockets does not increase Telegram capacity.
 
 ## Repeat
 
