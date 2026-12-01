@@ -2,7 +2,7 @@ export const ignoredChatAuthors = new Set(["nightbot", "streamelements", "reyoho
 
 export function isIgnoredChatCommand(messageText: string): boolean {
   const text = messageText.trim();
-  return /^!sr(?:\s|$)/i.test(text) || /(?:^|\s)catAsk(?=\s|$)/i.test(text) || /^(?:@\S+\s+)*Added to queue:/i.test(text);
+  return /^!(?:sr|songrequest)(?:\s|$)/i.test(text) || /(?:^|\s)catAsk(?=\s|$)/i.test(text) || /^(?:@\S+\s+)*Added to queue:/i.test(text);
 }
 
 export function isIgnoredChatAuthor(authorName: string): boolean {
