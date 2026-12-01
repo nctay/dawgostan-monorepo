@@ -394,6 +394,22 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests.map(({ body }) => body.message_thread_id)).toEqual([11, 11]);
   });
 
+  it.each(["not_sent", "sent"] as const)("keeps a retired destination closed after operator reconciliation: %s", async outcome => {
+    const { prisma } = await import("../prisma.js");
+    const { enqueueTopicDelivery, processTopicDeliveries, getTopicDelivery, resolveUnknownTopicDelivery } = await import("./topic-delivery.js");
+    const post = await storedPost({ parts: 12 });
+    const delivery = await enqueueTopicDelivery({ scope: "event:alice", destination: { chatId: "-100300", messageThreadId: 11 }, chatPostId: post.id, assetId: post.assetId! });
+    const now = new Date();
+    await prisma.topicDelivery.update({ where: { id: delivery!.id }, data: { status: "unknown", hadUncertainOutcome: true, destinationRetired: true,
+      attempts: { create: { fileOffset: 0, itemCount: 10, status: "unknown", startedAt: now, finishedAt: now } } } });
+    await resolveUnknownTopicDelivery(delivery!.id, outcome === "sent" ? { outcome, messageIds: Array.from({ length: 10 }, (_, i) => 500 + i) } : { outcome });
+    accept(); await processTopicDeliveries();
+    await enqueueTopicDelivery({ scope: "event:alice", destination: { chatId: "-100300", messageThreadId: 11 }, chatPostId: post.id, assetId: post.assetId! });
+    await processTopicDeliveries();
+    expect(requests).toEqual([]);
+    expect(await getTopicDelivery(delivery!.id)).toMatchObject({ destinationRetired: true, status: "skipped", messageIds: outcome === "sent" ? Array.from({ length: 10 }, (_, i) => 500 + i) : [] });
+  });
+
   it("requires an explicit valid destination before issuing any Telegram request", async () => {
     accept();
     const post = await storedPost();

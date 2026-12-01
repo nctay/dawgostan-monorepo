@@ -93,6 +93,7 @@ export async function switchArchiveEventToChannel(id: string, chatId: string) {
     if (await tx.topicDelivery.count({ where: { scope, status: "sending" } })) throw new Error("Wait for active deliveries or stop the worker before switching destinations");
     const now = (await tx.$queryRaw<Array<{ now: Date }>>`SELECT CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS now`)[0]!.now;
     await tx.archiveEvent.update({ where: { id }, data: { endsAt: now, supersededAt: now } });
+    await tx.topicDelivery.updateMany({ where: { scope }, data: { destinationRetired: true } });
     await tx.topicDelivery.updateMany({ where: { scope, status: { in: ["pending", "failed"] } },
       data: { status: "skipped", nextAttemptAt: null, lastError: "Destination replaced by a public channel" } });
     return tx.archiveEvent.create({ data: { ...config, roster: config.roster as Prisma.InputJsonValue, startsAt: now } });

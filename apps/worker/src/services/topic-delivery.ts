@@ -43,7 +43,7 @@ export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
     });
     // An unsent privacy cancellation must not consume a later permitted source's claim.
     if (delivery.status === "skipped") await tx.topicDelivery.updateMany({
-      where: { id: delivery.id, status: "skipped", nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
+      where: { id: delivery.id, status: "skipped", destinationRetired: false, nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
         attempts: { none: { status: { in: ["sending", "delivered", "unknown"] } } } },
       data: { chatPostId, status: "pending", nextAttemptAt: new Date(), lastError: null },
     });
@@ -57,7 +57,7 @@ export async function getTopicDelivery(id: string) {
 
 /** Only a known refusal is retryable without reconciliation. */
 export async function retryTopicDelivery(id: string): Promise<boolean> {
-  const retried = await prisma.topicDelivery.updateMany({ where: { id, status: "failed" },
+  const retried = await prisma.topicDelivery.updateMany({ where: { id, status: "failed", destinationRetired: false },
     data: { status: "pending", nextAttemptAt: new Date(), lastError: null } });
   return retried.count > 0;
 }
@@ -102,6 +102,10 @@ async function reserveBatch(id: string) {
       where: { id, status: "pending", nextAttemptAt: { lte: now } }, data: { status: "sending", nextAttemptAt: null },
     });
     if (!claim.count) return;
+    if (delivery.destinationRetired) {
+      await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", nextAttemptAt: null, lastError: "Destination has been retired" } });
+      return;
+    }
     const post = await allowedPost(tx, delivery.chatPostId, delivery.assetId);
     if (!post) {
       await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", lastError: "Source is no longer eligible for public delivery" } });

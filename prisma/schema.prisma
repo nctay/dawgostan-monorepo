@@ -436,6 +436,7 @@ model TopicDelivery {
   messageThreadId  Int
   assetId          String
   chatPostId       String
+  destinationRetired Boolean           @default(false)
   status           TopicDeliveryStatus @default(pending)
   nextAttemptAt    DateTime?           @default(now())
   nextFileOffset   Int                 @default(0)
