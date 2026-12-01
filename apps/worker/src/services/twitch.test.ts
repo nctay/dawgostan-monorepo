@@ -155,6 +155,8 @@ describe("twitch chat command filtering", () => {
   it("ignores song request commands", () => {
     expect(isIgnoredChatCommand("!sr https://youtu.be/abc")).toBe(true);
     expect(isIgnoredChatCommand("  !SR")).toBe(true);
+    expect(isIgnoredChatCommand("!song https://youtu.be/abc")).toBe(true);
+    expect(isIgnoredChatCommand("  !SONG")).toBe(true);
     expect(isIgnoredChatCommand("!songrequest https://youtu.be/abc")).toBe(true);
     expect(isIgnoredChatCommand(" \t!SoNgReQuEsT\thttps://youtu.be/abc")).toBe(true);
     expect(isIgnoredChatCommand("!songrequest")).toBe(true);
@@ -170,6 +172,8 @@ describe("twitch chat command filtering", () => {
   it("does not ignore regular messages that merely mention the command", () => {
     expect(isIgnoredChatCommand("look at this https://example.com/a.jpg !sr")).toBe(false);
     expect(isIgnoredChatCommand("!sra https://example.com/a.jpg")).toBe(false);
+    expect(isIgnoredChatCommand("look at this https://example.com/a.jpg !song")).toBe(false);
+    expect(isIgnoredChatCommand("!songbird https://example.com/a.jpg")).toBe(false);
     expect(isIgnoredChatCommand("look https://example.com/a.jpg !songrequest")).toBe(false);
     expect(isIgnoredChatCommand("!songrequester https://example.com/a.jpg")).toBe(false);
   });
@@ -179,6 +183,9 @@ describe("twitch chat command filtering", () => {
     expect(isIgnoredChatAuthor(" nightbot ")).toBe(true);
     expect(isIgnoredChatAuthor("StreamElements")).toBe(true);
     expect(isIgnoredChatAuthor(" streamelements ")).toBe(true);
+    expect(isIgnoredChatAuthor("RateCommunity")).toBe(true);
+    expect(isIgnoredChatAuthor(" ratecommunity ")).toBe(true);
+    expect(isIgnoredChatAuthor("RateCommunityViewer")).toBe(false);
     expect(isIgnoredChatAuthor("ReYohoho")).toBe(true);
     expect(isIgnoredChatAuthor(" reyoHOHO ")).toBe(true);
     expect(isIgnoredChatAuthor("RealViewer")).toBe(false);
@@ -284,6 +291,7 @@ describe("Twitch IRC message lookups", () => {
     { text: url, id: undefined, lookups: 1, jobs: 1 },
     { text: "plain text", id: undefined, lookups: 0, jobs: 0 },
     { text: `!sr ${url}`, id: "ignored", lookups: 0, jobs: 0 },
+    { text: `!song ${url}`, id: "ignored-song", lookups: 0, jobs: 0 },
     { text: `!songrequest ${url}`, id: "songrequest", lookups: 0, jobs: 0 },
     { text: ` \t!SoNgReQuEsT\t${url}`, id: "songrequest-case", lookups: 0, jobs: 0 },
   ])("looks up the context $lookups time(s) for '$text' with ID $id", async ({ text, id, lookups, jobs }) => {

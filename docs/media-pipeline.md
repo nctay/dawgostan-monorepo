@@ -12,9 +12,9 @@ Worker проверяет очередь загрузок каждые 5 сек�
 
 До извлечения URL отбрасываются:
 
-- `!sr` в начале сообщения;
+- `!sr` или `!song` в начале сообщения;
 - отдельный маркер `catAsk`;
-- авторы `Nightbot`, `StreamElements`;
+- авторы `Nightbot`, `StreamElements`, `RateCommunity`;
 - w.tv markers `GSS-media`, `ME-*`.
 
 Сообщение с `!skip_tg` получает флаг `skipTelegramPublic=true`. Медиа сохраняется в Telegram storage, а исходный текст — в БД. Публичные канал и бот пропускают это сообщение.
