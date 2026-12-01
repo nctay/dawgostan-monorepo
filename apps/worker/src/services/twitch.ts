@@ -4,6 +4,7 @@ import { Prisma, type StreamPlatform } from "@prisma/client";
 import { extractUrls, normalizeUrl, toUrl } from "@dawgostan/core";
 import { prisma } from "../prisma.js";
 import { env, privateStreamerLogins } from "../env.js";
+import { isOriginalPublicSource } from "./public-source.js";
 import { hasSkipTelegramPublicTag, isIgnoredChatAuthor, isIgnoredChatCommand, stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { prepareWtvMessage, resolveWtvRedirect, scopeWtvMessageIds } from "./wtv-short-links.js";
 import { saveChatMediaPost } from "./chat-media-post.js";
@@ -747,7 +748,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       streamSessionId: context.streamSessionId,
       twitchMessageId: input.twitchMessageId ? `${input.twitchMessageId}:${normalizedUrl}` : undefined,
       rawTwitchMessageId: input.twitchMessageId,
-      deferPublicCopy: Boolean((wtvMessageId || input.platform === "kick") && env.TELEGRAM_PUBLIC_CHANNEL_ID && !privateStreamerLogins.has(input.streamerLogin.toLowerCase())),
+      deferPublicCopy: Boolean((wtvMessageId || input.platform === "kick") && env.TELEGRAM_PUBLIC_CHANNEL_ID && !privateStreamerLogins.has(input.streamerLogin.toLowerCase()) && isOriginalPublicSource(input.streamerLogin, input.platform ?? (wtvMessageId ? "wtv" : "twitch"))),
       authorTwitchId: input.authorTwitchId,
       authorName: input.authorName,
       messageText: input.messageText,

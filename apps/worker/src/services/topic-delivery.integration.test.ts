@@ -31,6 +31,7 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     if (!address || typeof address === "string") throw new Error("Expected a local TCP port");
     transport.apiRoot = `http://127.0.0.1:${address.port}`;
     vi.stubEnv("DATABASE_URL", fixture.href);
+    vi.stubEnv("TWITCH_CHANNELS", "original");
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
     vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", "-200");
     vi.stubEnv("TELEGRAM_PRIVATE_STREAMER_LOGINS", "nctay");

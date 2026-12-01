@@ -27,6 +27,7 @@ const readVideoCodecMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../env.js", () => ({
   privateStreamerLogins: new Set(),
+  twitchChannels: ["streamer"], wtvChannels: [], kickChannels: [],
   env: {
     ALLOW_PRIVATE_MEDIA_HOSTS: true,
     ENABLE_PLATFORM_DOWNLOADS: true,

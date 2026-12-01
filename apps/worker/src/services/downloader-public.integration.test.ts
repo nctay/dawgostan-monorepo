@@ -39,6 +39,8 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
   }
   beforeAll(async () => {
     vi.stubEnv("DATABASE_URL", fixture.href);
+    vi.stubEnv("WTV_CHANNELS", login);
+    vi.stubEnv("KICK_CHANNELS", "kick_streamer_true,kick_streamer_false");
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
     vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", channel);
     vi.stubEnv("TELEGRAM_STORAGE_CHAT_ID", storage);

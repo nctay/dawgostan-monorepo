@@ -72,6 +72,7 @@ const prismaMock = vi.hoisted(() => ({
 
 vi.mock("../env.js", () => ({
   env: envMock,
+  twitchChannels: ["streamer"], wtvChannels: ["streamer"], kickChannels: [],
   privateStreamerLogins: privateStreamerLoginsMock,
 }));
 

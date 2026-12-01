@@ -36,6 +36,7 @@ describe.skipIf(!databaseUrl)("stored w.tv reposts on PostgreSQL", () => {
     transport.apiRoot = `http://127.0.0.1:${address.port}`;
     vi.stubEnv("DATABASE_URL", fixture.href);
     vi.stubEnv("WTV_CHANNELS", logins.join(","));
+    vi.stubEnv("TWITCH_CHANNELS", `twitch,original,${prefix}`);
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
     vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", "-200");
     await promisify(execFile)("pnpm", ["-w", "db:migrate"]);
@@ -60,9 +61,9 @@ describe.skipIf(!databaseUrl)("stored w.tv reposts on PostgreSQL", () => {
   async function queueFile(file: string, publishedAt: Date | null = null) {
     const { prisma } = await import("../prisma.js");
     const url = `https://media.example/${prefix}/${file}.jpg`;
-    const streamer = randomUUID();
+    const streamer = "original";
     return prisma.chatPost.create({ data: {
-      streamSession: { create: { startedAt: new Date(), streamer: { create: { login: streamer, displayName: streamer, twitchUserId: streamer } } } },
+      streamSession: { create: { startedAt: new Date(), streamer: { connectOrCreate: { where: { platform_login: { platform: "twitch", login: streamer } }, create: { login: streamer, displayName: streamer, twitchUserId: randomUUID() } } } } },
       authorName: "viewer", messageText: url, originalUrl: url, normalizedUrl: url, postedAt: new Date(), status: "stored", publicRetryAt: new Date(),
       asset: { connectOrCreate: { where: { normalizedUrl: url }, create: { originalUrl: url, normalizedUrl: url,
         status: "stored", telegramChatId: "-100", telegramMessageId: 42,

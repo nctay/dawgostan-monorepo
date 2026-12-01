@@ -1,6 +1,7 @@
 import { logServiceAlert, classifyOperationalError } from "../alert-log.js";
 import { env, privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
+import { isOriginalPublicSource } from "./public-source.js";
 import { publicChannelCaption, publicChannelSendLimiter, publicRepeatWindowMs, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
 
 const leaseMs = 10 * 60 * 1000;
@@ -18,7 +19,8 @@ async function reserveBatch(id: string) {
     const { asset, streamSession, publicFileOffset: offset } = post;
     const streamerLogin = streamSession.streamer.login;
     if (!asset?.telegramChatId || !asset.telegramMessageId || asset.visibility !== "public" || asset.status !== "stored" ||
-        post.status !== "stored" || post.skipTelegramPublic || privateStreamerLogins.has(streamerLogin.toLowerCase())) {
+        post.status !== "stored" || post.skipTelegramPublic || privateStreamerLogins.has(streamerLogin.toLowerCase()) ||
+        !isOriginalPublicSource(streamerLogin, streamSession.streamer.platform)) {
       await tx.chatPost.update({ where: { id }, data: { publicRetryAt: null } });
       if (asset && post.publicClaimedAt && offset === 0) {
         await tx.asset.updateMany({

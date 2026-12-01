@@ -56,6 +56,9 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     if (!address || typeof address === "string") throw new Error("Expected TCP port");
     transport.apiRoot = `http://127.0.0.1:${address.port}`;
     vi.stubEnv("DATABASE_URL", fixture.href);
+    vi.stubEnv("TWITCH_CHANNELS", "baseline");
+    vi.stubEnv("WTV_CHANNELS", "baseline");
+    vi.stubEnv("KICK_CHANNELS", "baseline");
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
     vi.stubEnv("TELEGRAM_STORAGE_CHAT_ID", "-100");
     vi.stubEnv("ALLOW_PRIVATE_MEDIA_HOSTS", "true");
@@ -120,6 +123,73 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await (await import("./event-routing.js")).processEventRouting(); await deliver();
     expect(requests).toHaveLength(2);
   });
+  it.each(["twitch", "wtv", "kick"] as const)("keeps event-only %s media out of the original channel and preserves dual publishing for ENV sources", async platform => {
+    const { prisma } = await import("../prisma.js");
+    const { env } = await import("../env.js");
+    const { publishStoredTelegramMedia } = await import("./telegram-storage.js");
+    const { processPublicReposts } = await import("./public-reposts.js");
+    const { processEventRouting } = await import("./event-routing.js");
+    const previous = env.TELEGRAM_PUBLIC_CHANNEL_ID;
+    env.TELEGRAM_PUBLIC_CHANNEL_ID = "-200";
+    try {
+      const externalId = platform === "twitch" ? "123" : `${platform}:123`;
+      await event({ roster: ["melharucos", "baseline"].map((login, i) => ({ id: login, name: login, messageThreadId: 11 + i,
+        accounts: [{ platform, login, externalId: i ? (platform === "twitch" ? "124" : `${platform}:124`) : externalId }] })) });
+      for (const [i, login] of ["melharucos", "baseline"].entries()) {
+        const source = await post({ platform, login, externalId: i ? (platform === "twitch" ? "124" : `${platform}:124`) : externalId });
+        const asset = await prisma.asset.update({ where: { id: source.assetId! }, data: { publicTelegramConfirmedAt: null } });
+        // Include old queued intents to prove that deployment also cancels retries.
+        await prisma.chatPost.update({ where: { id: source.id }, data: { publicRetryAt: new Date() } });
+        if (platform === "twitch") await publishStoredTelegramMedia(asset, { ...source, sourcePlatform: platform, streamerLogin: login, streamStartedAt: startsAt });
+        await processPublicReposts();
+      }
+      await processEventRouting(); await deliver();
+      expect(requests.map(request => [String(request.chat_id), request.message_thread_id])).toEqual([
+        ["-200", undefined], ["-100300", 11], ["-100300", 12],
+      ]);
+      expect(requests[0]!.caption).toContain("#baseline_stream");
+      expect(requests[1]!.caption).toContain("#melharucos_stream");
+      expect(await prisma.chatPost.count({ where: { publicRetryAt: { not: null } } })).toBe(0);
+    } finally { env.TELEGRAM_PUBLIC_CHANNEL_ID = previous; }
+  });
+
+  it("preserves a baseline Twitch reference joining an event-only download without leaking the event caption", async () => {
+    const { prisma } = await import("../prisma.js");
+    const { env } = await import("../env.js");
+    const previous = env.TELEGRAM_PUBLIC_CHANNEL_ID;
+    env.TELEGRAM_PUBLIC_CHANNEL_ID = "-200";
+    try {
+      await event({ roster: [
+        { id: "alice", name: "Alice", messageThreadId: 11, accounts: [{ platform: "twitch", externalId: "123", login: "alice" }] },
+        { id: "baseline", name: "Baseline", messageThreadId: 12, accounts: [{ platform: "twitch", externalId: "124", login: "baseline" }] },
+      ] });
+      for (const login of ["alice", "baseline"]) {
+        const seed = await post({ login, externalId: login === "alice" ? "123" : "124" });
+        await prisma.streamSession.update({ where: { id: seed.streamSessionId }, data: { status: "live", endedAt: null } });
+        await prisma.chatPost.delete({ where: { id: seed.id } });
+      }
+      vi.stubGlobal("fetch", async () => new Response("one-photo", { headers: { "content-type": "image/jpeg" } }));
+      const { ingestChatMessage } = await import("./twitch.js");
+      const url = "https://media.example/event-shared.jpg";
+      const ingest = (login: string) => ingestChatMessage({ platform: "twitch", streamerLogin: login, twitchMessageId: login,
+        authorName: login, messageText: `${url} ${login}`, postedAt: new Date("2026-11-30T12:30:00Z") });
+      await ingest("alice");
+      onUpload = async () => { await ingest("baseline"); };
+      const { processDownloadQueue, waitForDownloadQueue } = await import("./downloader.js");
+      processDownloadQueue(); await waitForDownloadQueue();
+      const { processPublicReposts } = await import("./public-reposts.js");
+      await processPublicReposts();
+      const { processEventRouting } = await import("./event-routing.js");
+      await processEventRouting(); await deliver();
+      expect(uploads).toBe(1);
+      expect(requests.map(request => [String(request.chat_id), request.message_thread_id])).toEqual([
+        ["-200", undefined], ["-100300", 11], ["-100300", 12],
+      ]);
+      expect(requests[0]!.caption).toContain("#baseline_stream");
+      expect(requests[0]!.caption).not.toContain("#alice_stream");
+    } finally { env.TELEGRAM_PUBLIC_CHANNEL_ID = previous; }
+  }, 15_000);
+
   it("routes every public reference joining a private source's single download, stored URL and hash reuse", async () => {
     await event();
     const { prisma } = await import("../prisma.js");

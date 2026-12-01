@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { env, privateStreamerLogins } from "../env.js";
+import { env, privateStreamerLogins, twitchChannels, wtvChannels, kickChannels } from "../env.js";
 import { prisma } from "../prisma.js";
 
 // Ingestion locks the URL's asset before attaching a post. Take the same lock
@@ -14,12 +14,15 @@ export async function markStoredReferences(assetId: string, normalizedUrl: strin
 
   await prisma.$transaction([
     lockDownloadAssets(normalizedUrl, duplicateAssetIds),
-    // Each newly stored w.tv/Kick post carries its own delivery intent, including
-    // eligible viewers who joined a download whose original sender opted out.
+    // Baseline references joining a download keep their own public intent,
+    // even when an event-only source owns the shared download.
     prisma.$executeRaw`UPDATE chat_posts p
       SET "assetId" = a.id, status = 'stored',
           "publicRetryAt" = CASE WHEN ${Boolean(env.TELEGRAM_PUBLIC_CHANNEL_ID)}
-            AND (${recoverPublicDelivery} OR s.platform = 'kick' OR COALESCE(p."rawTwitchMessageId", p."twitchMessageId") LIKE 'wtv:%')
+            AND ((s.platform = 'twitch' AND lower(s.login) = ANY(${twitchChannels}::text[]))
+              OR (s.platform = 'wtv' AND lower(s.login) = ANY(${wtvChannels}::text[]))
+              OR (s.platform = 'kick' AND lower(s.login) = ANY(${kickChannels}::text[])))
+            AND (${recoverPublicDelivery} OR p.id <> ${chatPostId} OR s.platform = 'kick' OR COALESCE(p."rawTwitchMessageId", p."twitchMessageId") LIKE 'wtv:%')
             AND NOT p."skipTelegramPublic" AND a.visibility = 'public'
             AND a."telegramChatId" IS NOT NULL AND a."telegramMessageId" IS NOT NULL
             AND lower(s.login) <> ALL(${[...privateStreamerLogins]}::text[])

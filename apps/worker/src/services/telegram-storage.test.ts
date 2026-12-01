@@ -20,7 +20,8 @@ vi.mock("grammy", () => ({
 }));
 
 vi.mock("../env.js", () => ({
-  env: { TELEGRAM_BOT_TOKEN: "token", TELEGRAM_STORAGE_CHAT_ID: "-100storage", TELEGRAM_PUBLIC_CHANNEL_ID: "-100public" },
+  env: { TWITCH_CHANNELS: "streamer,dawgonosik", WTV_CHANNELS: "", KICK_CHANNELS: "", TELEGRAM_BOT_TOKEN: "token", TELEGRAM_STORAGE_CHAT_ID: "-100storage", TELEGRAM_PUBLIC_CHANNEL_ID: "-100public", TELEGRAM_DELETED_CHANNEL_ID: "-100deleted" },
+  twitchChannels: ["streamer", "dawgonosik"], wtvChannels: [], kickChannels: [],
   privateStreamerLogins: new Set<string>(),
 }));
 
@@ -499,6 +500,31 @@ else printf jpeg; fi
     expect(apiMock.sendVideo).toHaveBeenCalledWith("-100public", "file-11", expect.objectContaining({
       caption: expect.stringContaining("#streamer_stream"), supports_streaming: true,
     }));
+  });
+
+  it.each([
+    ["twitch", "melharucos"], ["kick", "streamer"], ["wtv", "streamer"],
+  ] as const)("does not publish a non-ENV %s source to the original public channel", async (sourcePlatform, streamerLogin) => {
+    apiMock.copyMessage.mockResolvedValue({ message_id: 2 });
+    const { publishStoredTelegramMedia } = await import("./telegram-storage.js");
+    await publishStoredTelegramMedia({
+      id: "event-only", visibility: "public", telegramChatId: "-100storage", telegramMessageId: 1,
+      telegramFileId: "file-1", telegramFileIds: [], telegramIsAnimation: false,
+      publicHasSpoiler: false, mimeType: "image/jpeg", mediaType: "image",
+      publicTelegramChatId: null, publicTelegramMessageId: null,
+    }, {
+      streamerLogin, sourcePlatform, streamStartedAt: new Date(), authorName: "viewer", messageText: "https://example.com/image.jpg", skipTelegramPublic: false,
+    });
+    expect(apiMock.copyMessage).not.toHaveBeenCalled();
+    expect(prismaMock.asset.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("does not publish event-only deleted chat messages to the original deleted-message channel", async () => {
+    const { publishDeletedChatMessage } = await import("./telegram-storage.js");
+    expect(await publishDeletedChatMessage({ streamerLogin: "melharucos", streamStartedAt: new Date(),
+      authorName: "viewer", messageText: "deleted text", twitchMessageId: "deleted", linkedPosts: [],
+    })).toBeNull();
+    expect(apiMock.copyMessage).not.toHaveBeenCalled();
   });
 
   it("keeps Unicode letters in the public sender hashtag", async () => {

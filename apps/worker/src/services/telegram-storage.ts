@@ -9,6 +9,7 @@ import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
 import { stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { SerialRateLimiter } from "./rate-limit.js";
+import { isOriginalPublicSource } from "./public-source.js";
 
 let bot: Bot | null = null;
 const storageSendLimiter = new SerialRateLimiter(1100);
@@ -220,7 +221,7 @@ export async function publishStoredTelegramMedia(
     console.log(`[telegram] skip public channel user_tag streamer=${metadata.streamerLogin}`);
     return;
   }
-  if (!env.TELEGRAM_PUBLIC_CHANNEL_ID) return;
+  if (!env.TELEGRAM_PUBLIC_CHANNEL_ID || !isOriginalPublicSource(metadata.streamerLogin, metadata.sourcePlatform)) return;
   if (privateStreamerLogins.has(metadata.streamerLogin.toLowerCase())) {
     console.log(`[telegram] skip public channel private_streamer=${metadata.streamerLogin}`);
     return;
@@ -384,7 +385,7 @@ export type DeletedChatMessageMetadata = {
 };
 
 export async function publishDeletedChatMessage(metadata: DeletedChatMessageMetadata): Promise<{ telegramChatId: string; telegramMessageId: number } | null> {
-  if (!env.TELEGRAM_DELETED_CHANNEL_ID) return null;
+  if (!env.TELEGRAM_DELETED_CHANNEL_ID || !isOriginalPublicSource(metadata.streamerLogin)) return null;
   if (metadata.linkedPosts.some((post) => post.asset?.visibility === "hidden")) {
     console.log(`[telegram] skip deleted channel hidden_asset message=${metadata.twitchMessageId}`);
     return null;
