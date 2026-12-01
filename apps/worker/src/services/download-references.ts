@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { env, privateStreamerLogins, twitchChannels, wtvChannels, kickChannels } from "../env.js";
 import { prisma } from "../prisma.js";
+import { ignoredChatAuthors } from "./chat-filter.js";
 
 // Ingestion locks the URL's asset before attaching a post. Take the same lock
 // before each terminal transition so it sees every post joining that job.
@@ -23,7 +24,7 @@ export async function markStoredReferences(assetId: string, normalizedUrl: strin
               OR (s.platform = 'wtv' AND lower(s.login) = ANY(${wtvChannels}::text[]))
               OR (s.platform = 'kick' AND lower(s.login) = ANY(${kickChannels}::text[])))
             AND (${recoverPublicDelivery} OR p.id <> ${chatPostId} OR s.platform = 'kick' OR COALESCE(p."rawTwitchMessageId", p."twitchMessageId") LIKE 'wtv:%')
-            AND NOT p."skipTelegramPublic" AND a.visibility = 'public'
+            AND NOT p."skipTelegramPublic" AND lower(btrim(p."authorName")) <> ALL(${[...ignoredChatAuthors]}::text[]) AND a.visibility = 'public'
             AND a."telegramChatId" IS NOT NULL AND a."telegramMessageId" IS NOT NULL
             AND lower(s.login) <> ALL(${[...privateStreamerLogins]}::text[])
             THEN CURRENT_TIMESTAMP AT TIME ZONE 'UTC' END

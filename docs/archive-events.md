@@ -41,3 +41,20 @@ EVENT_ROUTING_TEST_DATABASE_URL='postgresql://test-user:test-password@127.0.0.1:
   pnpm --filter worker exec vitest run src/services/archive-event.integration.test.ts src/services/event-routing.integration.test.ts
 pnpm --filter worker exec vitest run src/services/event-sources.test.ts src/worker-loop.test.ts
 ```
+
+
+## Public channel feed
+
+NASRAL now targets [the public channel](https://t.me/nasral_chat_meme), configured in `apps/worker/config/nasral-channel.json`. Its active event ID is `nasral-channel`. An event can target a public broadcast channel: set every participant's `messageThreadId` to `0`. This is a database key for the root feed, never a Telegram thread ID; outgoing Telegram requests omit `message_thread_id`. Mixed root/topic manifests are rejected. The publisher must have `can_post_messages` in the channel. Root feeds deduplicate Assets across all participants using one `<event ID>:channel` scope. The original ENV public channel remains independent.
+
+To replace the active NASRAL forum with a fresh channel, add the existing publisher bot as a channel administrator with posting permission, then stop the worker and run:
+
+```bash
+docker compose -f docker-compose.prod.yml stop worker
+docker compose -f docker-compose.prod.yml run --rm worker node apps/worker/dist/scripts/configure-event.js switch-channel nasral NEW_CHANNEL_ID
+docker compose -f docker-compose.prod.yml up -d worker
+```
+
+This explicit cutover creates `nasral-channel`, starts it at the same database timestamp that ends and supersedes `nasral`, copies the verified account roster and uses one feed. Old delivered/unknown receipts remain unchanged; old pending/failed topic intents are retired. Superseded destinations no longer reconcile. Repeating the same command preserves the first cutover; another destination is rejected. No pre-cutover history is imported. The channel event remains open until the owner stops it with `stop nasral-channel`. Delete the old Telegram group only after verifying delivery to the new channel.
+
+The global ignored-author list also blocks `ReYohoho` case-insensitively at ingestion and before queued public/event/deleted-chat publication. A shared file can still be published when a permitted author independently submitted it.

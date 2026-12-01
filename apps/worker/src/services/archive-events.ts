@@ -72,3 +72,29 @@ export async function stopArchiveEvent(id: string) {
     return tx.archiveEvent.findUniqueOrThrow({ where: { id } });
   });
 }
+
+/** Explicit destination cutover; old receipts stay immutable and no historical posts are imported. */
+export async function switchArchiveEventToChannel(id: string, chatId: string) {
+  const previous = await getArchiveEvent(id);
+  const nextId = eventIdSchema.parse(`${id}-channel`);
+  const config = archiveEventSchema.parse({ id: nextId, name: previous.name, chatId,
+    roster: previous.roster.map(person => ({ ...person, messageThreadId: 0 })) });
+  await verifyEventDestinations(config);
+  return prisma.$transaction(async tx => {
+    for (const key of [id, nextId].sort()) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`archive-event:${key}`}))`;
+    const old = await tx.archiveEvent.findUniqueOrThrow({ where: { id } });
+    const existing = await tx.archiveEvent.findUnique({ where: { id: nextId } });
+    if (existing) {
+      if (!old.supersededAt || existing.chatId !== chatId) throw new Error("A different channel cutover already exists");
+      return existing;
+    }
+    if (!old.startsAt || old.endsAt || old.supersededAt || old.chatId !== previous.chatId || JSON.stringify(eventRosterSchema.parse(old.roster)) !== JSON.stringify(previous.roster)) throw new Error("The active event changed; retry with its current configuration");
+    const scope = { startsWith: `${id}:` };
+    if (await tx.topicDelivery.count({ where: { scope, status: "sending" } })) throw new Error("Wait for active deliveries or stop the worker before switching destinations");
+    const now = (await tx.$queryRaw<Array<{ now: Date }>>`SELECT CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS now`)[0]!.now;
+    await tx.archiveEvent.update({ where: { id }, data: { endsAt: now, supersededAt: now } });
+    await tx.topicDelivery.updateMany({ where: { scope, status: { in: ["pending", "failed"] } },
+      data: { status: "skipped", nextAttemptAt: null, lastError: "Destination replaced by a public channel" } });
+    return tx.archiveEvent.create({ data: { ...config, roster: config.roster as Prisma.InputJsonValue, startsAt: now } });
+  });
+}

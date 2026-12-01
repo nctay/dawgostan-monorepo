@@ -1,4 +1,4 @@
-const ignoredChatAuthors = new Set(["nightbot", "streamelements"]);
+export const ignoredChatAuthors = new Set(["nightbot", "streamelements", "reyohoho"]);
 
 export function isIgnoredChatCommand(messageText: string): boolean {
   const text = messageText.trim();

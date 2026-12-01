@@ -65,6 +65,26 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
     vi.unstubAllEnvs();
   });
 
+  it("drops an ignored queued author's public intent and publishes a permitted sibling of the shared download", async () => {
+    const { prisma } = await import("../prisma.js");
+    const { processPublicReposts } = await import("./public-reposts.js");
+    const url = direct("ignored-shared");
+    vi.stubGlobal("fetch", async () => new Response("one-file", { headers: { "content-type": "image/jpeg" } }));
+    vi.spyOn(Api.prototype, "sendPhoto").mockResolvedValue(photo(29));
+    const copy = vi.spyOn(Api.prototype, "copyMessage").mockResolvedValue({ message_id: 129 });
+    await ingest("before-ignore", `ignored caption ${url}`);
+    await ingest("permitted-viewer", `permitted caption ${url}`);
+    await prisma.chatPost.updateMany({ where: { normalizedUrl: url, authorName: "before-ignore" }, data: { authorName: "ReYohoho" } });
+    await download();
+    await processPublicReposts();
+    expect(copy.mock.calls).toEqual([[channel, storage, 29, expect.objectContaining({ caption: expect.stringContaining("#user_permitted_viewer: permitted caption") })]]);
+    const ignored = await prisma.chatPost.findFirstOrThrow({ where: { normalizedUrl: url, authorName: "ReYohoho" } });
+    expect(ignored.publicRetryAt).toBeNull();
+    await prisma.chatPost.update({ where: { id: ignored.id }, data: { publicRetryAt: new Date() } });
+    await processPublicReposts();
+    expect(copy).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
   it.each([true, false])("publishes the permitted Kick author after a shared pending download (original skip %s)", async skip => {
     const { prisma } = await import("../prisma.js");
     const { ingestChatMessage } = await import("./twitch.js");

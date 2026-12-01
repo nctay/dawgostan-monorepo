@@ -15,12 +15,13 @@ const accountSchema = z.object({
   }
 });
 export const eventRosterSchema = z.array(z.object({
-  id: eventIdSchema, name: z.string().trim().min(1).max(128), messageThreadId: z.number().int().positive().max(2_147_483_647),
+  id: eventIdSchema, name: z.string().trim().min(1).max(128), messageThreadId: z.number().int().nonnegative().max(2_147_483_647),
   accounts: z.array(accountSchema).min(1).max(32),
 }).strict()).min(1).max(100).superRefine((roster, ctx) => {
+  if (roster.some(p => p.messageThreadId === 0) && roster.some(p => p.messageThreadId > 0)) ctx.addIssue({ code: "custom", message: "Choose one channel feed or separate forum topics" });
   const ids = new Set<string>(), topics = new Set<number>(), accounts = new Set<string>(), logins = new Set<string>();
   for (const participant of roster) {
-    if (ids.has(participant.id) || topics.has(participant.messageThreadId)) ctx.addIssue({ code: "custom", message: "Participant IDs and topic IDs must be unique" });
+    if (ids.has(participant.id) || (participant.messageThreadId > 0 && topics.has(participant.messageThreadId))) ctx.addIssue({ code: "custom", message: "Participant IDs and topic IDs must be unique" });
     ids.add(participant.id); topics.add(participant.messageThreadId);
     for (const account of participant.accounts) {
       const key = accountKey(account), loginKey = `${account.platform}:${account.login}`;

@@ -1,16 +1,17 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma.js";
 import { privateStreamerLogins } from "../env.js";
+import { ignoredChatAuthors } from "./chat-filter.js";
 import { eventAccountWindow, eventRosterSchema } from "./archive-event-config.js";
 import { enqueueTopicDelivery } from "./topic-delivery.js";
 
 /** Reconcile durable stored posts, including late completions in a closed event window. */
 export async function processEventRouting(signal?: AbortSignal): Promise<void> {
-  const events = await prisma.archiveEvent.findMany({ where: { startsAt: { not: null } }, orderBy: { id: "asc" } });
+  const events = await prisma.archiveEvent.findMany({ where: { startsAt: { not: null }, supersededAt: null }, orderBy: { id: "asc" } });
   for (const event of events) {
     for (const person of eventRosterSchema.parse(event.roster)) {
       if (signal?.aborted) return;
-      const scope = `${event.id}:${person.id}`;
+      const scope = `${event.id}:${person.messageThreadId === 0 ? "channel" : person.id}`;
       const bindings = person.accounts.map(account => {
         const window = eventAccountWindow({ startsAt: event.startsAt!, endsAt: event.endsAt }, account);
         return Prisma.sql`(s.platform = ${account.platform}::"StreamPlatform" AND s."twitchUserId" = ${account.externalId}
@@ -25,6 +26,7 @@ export async function processEventRouting(signal?: AbortSignal): Promise<void> {
         WHERE (${Prisma.join(bindings, " OR ")})
           AND (current_event."endsAt" IS NULL OR p."postedAt" < current_event."endsAt")
           AND p.status = 'stored' AND NOT p."skipTelegramPublic"
+          AND lower(btrim(p."authorName")) <> ALL(${[...ignoredChatAuthors]}::text[])
           AND lower(s.login) <> ALL(${[...privateStreamerLogins]}::text[])
           AND a.status = 'stored' AND a.visibility = 'public' AND a."deletedAt" IS NULL
           AND a."storageProvider" = 'telegram' AND a."telegramChatId" IS NOT NULL AND a."telegramChatId" <> '' AND a."telegramMessageId" > 0

@@ -5,7 +5,7 @@ import { env } from "../env.js";
 import { KickApi } from "./kick-api.js";
 import type { ArchiveEventConfig } from "./archive-event-config.js";
 
-/** Read-only preflight: verify exact account IDs and the existing forum publisher. */
+/** Read-only preflight: verify exact account IDs and the existing destination publisher. */
 export async function verifyEventDestinations(config: ArchiveEventConfig): Promise<void> {
   const accounts = config.roster.flatMap(person => person.accounts).filter(account => !account.validUntil);
   const signal = AbortSignal.timeout(60_000);
@@ -44,17 +44,18 @@ export async function verifyEventDestinations(config: ArchiveEventConfig): Promi
       if (`wtv:${profile.profile.userId}` !== account.externalId || profile.profile.nickname.toLowerCase() !== account.login) throw new Error(`W.tv identity mismatch: ${account.login}`);
     }
   }
-  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN is required to verify the forum publisher");
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN is required to verify the destination publisher");
   const bot = new Bot(env.TELEGRAM_BOT_TOKEN, { client: { fetch: telegramFetch, timeoutSeconds: 20 } });
   const telegramSignal = signal as Parameters<typeof bot.api.getMe>[0];
   try {
     const chat = await bot.api.getChat(config.chatId, telegramSignal);
-    if (chat.type !== "supergroup" || !chat.is_forum) throw new Error("The event destination must be an existing forum supergroup");
+    const channelFeed = config.roster.every(person => person.messageThreadId === 0);
+    if (channelFeed ? chat.type !== "channel" : chat.type !== "supergroup" || !chat.is_forum) throw new Error("The event destination type does not match the delivery mode");
     const me = await bot.api.getMe(telegramSignal);
     const member = await bot.api.getChatMember(config.chatId, me.id, telegramSignal);
-    if (member.status !== "creator" && (member.status !== "administrator" || !member.can_manage_topics)) throw new Error("The publisher bot must administer the existing forum topics");
+    if (member.status !== "creator" && (member.status !== "administrator" || (channelFeed ? !member.can_post_messages : !member.can_manage_topics))) throw new Error("The publisher bot lacks posting or topic permissions");
   } catch {
     // grammY error objects include request URLs containing the bot token.
-    throw new Error("Forum publisher verification failed: check supergroup ID, forum mode and bot topic permissions");
+    throw new Error("Publisher verification failed: check destination type and bot posting/topic permissions");
   }
 }

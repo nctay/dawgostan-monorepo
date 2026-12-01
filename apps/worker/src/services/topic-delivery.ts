@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
+import { isIgnoredChatAuthor } from "./chat-filter.js";
 import { publicChannelCaption, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
 
 type Destination = { chatId: string; messageThreadId: number };
@@ -10,7 +11,7 @@ const postInclude = { asset: true, streamSession: { include: { streamer: true } 
 type SourcePost = Prisma.ChatPostGetPayload<{ include: typeof postInclude }>;
 
 function eligible(post: SourcePost | null, assetId: string): post is SourcePost & { asset: NonNullable<SourcePost["asset"]> } {
-  return !!post && post.assetId === assetId && post.status === "stored" && !post.skipTelegramPublic &&
+  return !!post && post.assetId === assetId && post.status === "stored" && !post.skipTelegramPublic && !isIgnoredChatAuthor(post.authorName) &&
     !privateStreamerLogins.has(post.streamSession.streamer.login.toLowerCase()) && !!post.asset &&
     post.asset.status === "stored" && post.asset.visibility === "public" && post.asset.storageProvider === "telegram" &&
     !!post.asset.telegramChatId && !!post.asset.telegramMessageId;
@@ -30,8 +31,8 @@ async function allowedPost(client: Prisma.TransactionClient, chatPostId: string,
 /** scope identifies the caller's deduplication boundary, e.g. `${eventId}:${participantId}`. */
 export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
   const { scope, destination: { chatId, messageThreadId }, chatPostId, assetId } = input;
-  if (!scope.trim() || !/^-100\d+$/.test(chatId) || !Number.isSafeInteger(messageThreadId) || messageThreadId <= 0 || messageThreadId > 2_147_483_647) {
-    throw new Error("An explicit supergroup chat_id and positive message_thread_id are required");
+  if (!scope.trim() || !/^-100\d+$/.test(chatId) || !Number.isSafeInteger(messageThreadId) || messageThreadId < 0 || messageThreadId > 2_147_483_647) {
+    throw new Error("An explicit channel/supergroup chat_id and nonnegative thread key are required");
   }
   const post = await allowedPost(prisma, chatPostId, assetId);
   if (!post) return null;
@@ -169,7 +170,7 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
     try {
       const requestSignal = AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
       const sent = await sendStoredTelegramMediaBatch(batch.delivery.chatId, batch.asset, batch.caption, batch.delivery.nextFileOffset,
-        { messageThreadId: batch.delivery.messageThreadId, signal: requestSignal });
+        { messageThreadId: batch.delivery.messageThreadId || undefined, signal: requestSignal });
       messageIds = sent.message_ids ?? [sent.message_id];
       if (messageIds.length !== batch.attempt.itemCount || new Set(messageIds).size !== messageIds.length || messageIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
         messageIds = [...new Set(messageIds.filter(id => Number.isSafeInteger(id) && id > 0))];

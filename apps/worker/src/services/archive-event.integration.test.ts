@@ -20,11 +20,12 @@ describe.skipIf(!databaseUrl)("archive event configuration on PostgreSQL", () =>
   const schema = `archive_event_${randomUUID().replaceAll("-", "")}`;
   const fixture = new URL(databaseUrl ?? "postgresql://localhost/test");
   fixture.searchParams.set("schema", schema);
+  let channelMode = false, canPost = true;
   const server = createServer((req, res) => {
     const method = req.url!.split("/").pop();
-    const result = method === "getChat" ? { id: -100300, type: "supergroup", is_forum: true }
+    const result = method === "getChat" ? { id: -100300, type: channelMode ? "channel" : "supergroup", is_forum: !channelMode }
       : method === "getMe" ? { id: 1, is_bot: true, first_name: "fixture" }
-      : { status: "administrator", can_manage_topics: true };
+      : { status: "administrator", can_manage_topics: true, can_post_messages: canPost };
     res.end(JSON.stringify({ ok: true, result }));
   });
   beforeAll(async () => {
@@ -43,6 +44,7 @@ describe.skipIf(!databaseUrl)("archive event configuration on PostgreSQL", () =>
     const { prisma } = await import("../prisma.js");
     await prisma.archiveEvent.deleteMany();
     vi.unstubAllGlobals();
+    channelMode = false; canPost = true;
   });
   afterAll(async () => {
     const { prisma } = await import("../prisma.js");
@@ -60,8 +62,8 @@ describe.skipIf(!databaseUrl)("archive event configuration on PostgreSQL", () =>
       const target = String(url);
       if (target.includes("oauth2/token")) return Response.json({ access_token: "fixture" });
       if (target.includes("helix/users")) return Response.json({ data: [{ id: "123", login: "alice" }, { id: "456", login: "bob" }] });
-      if (target.includes("getChatMember")) return Response.json({ ok: true, result: { status: "administrator", can_manage_topics: true } });
-      if (target.includes("getChat")) return Response.json({ ok: true, result: { id: -100300, type: "supergroup", is_forum: true } });
+      if (target.includes("getChatMember")) return Response.json({ ok: true, result: { status: "administrator", can_manage_topics: true, can_post_messages: canPost } });
+      if (target.includes("getChat")) return Response.json({ ok: true, result: { id: -100300, type: channelMode ? "channel" : "supergroup", is_forum: !channelMode } });
       if (target.includes("getMe")) return Response.json({ ok: true, result: { id: 1, is_bot: true, first_name: "fixture" } });
       throw new Error(`Unexpected external request: ${target}`);
     }));
@@ -101,6 +103,33 @@ describe.skipIf(!databaseUrl)("archive event configuration on PostgreSQL", () =>
     await expect(events.configureArchiveEvent({ ...manifest, roster: [{ ...manifest.roster[0]!, messageThreadId: 99 }] })).rejects.toThrow(/immutable/);
     await expect(events.configureArchiveEvent({ ...manifest, chatId: "-100999" })).rejects.toThrow(/immutable/);
     expect((await events.getArchiveEvent("nasral")).startsAt).toEqual(active.startsAt);
+  });
+
+  it("switches an active forum to a new channel once, with one timestamp and no historical import", async () => {
+    platformApi();
+    const events = await import("./archive-events.js");
+    await events.configureArchiveEvent(manifest); const active = await events.startArchiveEvent("nasral");
+    channelMode = true;
+    const next = await events.switchArchiveEventToChannel("nasral", "-100300");
+    const old = await events.getArchiveEvent("nasral");
+    expect(next).toMatchObject({ id: "nasral-channel", endsAt: null, supersededAt: null });
+    expect(next.startsAt).toEqual(old.endsAt);
+    expect(old.supersededAt).toEqual(old.endsAt);
+    expect(old.startsAt).toEqual(active.startsAt);
+    expect((await events.getArchiveEvent(next.id)).roster[0]!.messageThreadId).toBe(0);
+    expect((await events.switchArchiveEventToChannel("nasral", "-100300")).startsAt).toEqual(next.startsAt);
+    await expect(events.switchArchiveEventToChannel("nasral", "-100999")).rejects.toThrow(/different/);
+  });
+
+  it("requires channel posting permission and rejects mixed channel/topic destinations", async () => {
+    platformApi(); channelMode = true; canPost = false;
+    const events = await import("./archive-events.js");
+    await expect(events.configureArchiveEvent({ ...manifest, roster: manifest.roster.map(p => ({ ...p, messageThreadId: 0 })) })).rejects.toThrow(/verification failed/);
+    canPost = true;
+    await expect(events.configureArchiveEvent({ ...manifest, roster: [
+      { ...manifest.roster[0]!, messageThreadId: 0 },
+      { id: "bob", name: "Bob", messageThreadId: 22, accounts: [{ platform: "twitch", externalId: "456", login: "bob" }] },
+    ] })).rejects.toThrow(/one channel/);
   });
 
   it("rejects duplicate topics, ambiguous identities and historical account additions", async () => {

@@ -1,0 +1,175 @@
+{
+  "id": "nasral-channel",
+  "name": "NASRAL",
+  "chatId": "-1006000391871",
+  "roster": [
+    {
+      "id": "praden",
+      "name": "praden",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "praden",
+          "externalId": "24641245"
+        }
+      ]
+    },
+    {
+      "id": "vjlinktopgamer",
+      "name": "vjlinktopgamer",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "kick",
+          "login": "vjlinktopgamer",
+          "externalId": "kick:124350016"
+        }
+      ]
+    },
+    {
+      "id": "ozon689games3",
+      "name": "ozon689games3",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "kick",
+          "login": "ozon689games3",
+          "externalId": "kick:38211081"
+        }
+      ]
+    },
+    {
+      "id": "dawgonosik",
+      "name": "Dawgonosik",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "dawgonosik",
+          "externalId": "189848261"
+        }
+      ]
+    },
+    {
+      "id": "nenormova",
+      "name": "nenormova",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "nenormova",
+          "externalId": "408223157"
+        }
+      ]
+    },
+    {
+      "id": "karmikkoala",
+      "name": "karmikkoala",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "karmikkoala",
+          "externalId": "54742538"
+        }
+      ]
+    },
+    {
+      "id": "lasqa",
+      "name": "lasqa",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "lasqa",
+          "externalId": "60796327"
+        }
+      ]
+    },
+    {
+      "id": "melharucos",
+      "name": "melharucos",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "melharucos",
+          "externalId": "26819117"
+        }
+      ]
+    },
+    {
+      "id": "charmy_games",
+      "name": "charmy_games",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "charmy_games",
+          "externalId": "821350640"
+        }
+      ]
+    },
+    {
+      "id": "alinarinrin",
+      "name": "alinarinrin",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "alinarinrin",
+          "externalId": "114037984"
+        }
+      ]
+    },
+    {
+      "id": "viktorzu",
+      "name": "viktorzu",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "viktorzu",
+          "externalId": "62557718"
+        }
+      ]
+    },
+    {
+      "id": "gladvalakaspwnz",
+      "name": "gladvalakaspwnz",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "kick",
+          "login": "gladvalakaspwnz",
+          "externalId": "kick:52754623"
+        }
+      ]
+    },
+    {
+      "id": "arrowwoods",
+      "name": "arrowwoods",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "twitch",
+          "login": "arrowwoods",
+          "externalId": "116289532"
+        }
+      ]
+    },
+    {
+      "id": "maddyson",
+      "name": "maddyson",
+      "messageThreadId": 0,
+      "accounts": [
+        {
+          "platform": "kick",
+          "login": "maddyson",
+          "externalId": "kick:16957782"
+        }
+      ]
+    }
+  ]
+}

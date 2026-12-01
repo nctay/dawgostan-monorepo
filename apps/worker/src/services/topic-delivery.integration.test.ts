@@ -394,12 +394,12 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests.map(({ body }) => body.message_thread_id)).toEqual([11, 11]);
   });
 
-  it("requires an explicit valid topic before issuing any Telegram request", async () => {
+  it("requires an explicit valid destination before issuing any Telegram request", async () => {
     accept();
     const post = await storedPost();
     const { enqueueTopicDelivery } = await import("./topic-delivery.js");
-    for (const messageThreadId of [0, -1, 1.5, 2_147_483_648, Number.NaN]) {
-      await expect(enqueueTopicDelivery({ scope: "event:alice", destination: { chatId: "-100300", messageThreadId }, chatPostId: post.id, assetId: post.assetId! })).rejects.toThrow("explicit supergroup");
+    for (const messageThreadId of [-1, 1.5, 2_147_483_648, Number.NaN]) {
+      await expect(enqueueTopicDelivery({ scope: "event:alice", destination: { chatId: "-100300", messageThreadId }, chatPostId: post.id, assetId: post.assetId! })).rejects.toThrow("nonnegative thread key");
     }
     expect(requests).toEqual([]);
   });

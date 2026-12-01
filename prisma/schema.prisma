@@ -483,6 +483,7 @@ model ArchiveEvent {
   name      String
   chatId    String
   startsAt  DateTime?
+  supersededAt DateTime?
   endsAt    DateTime?
   roster    Json
   createdAt DateTime @default(now())

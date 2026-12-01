@@ -174,6 +174,8 @@ describe("twitch chat command filtering", () => {
     expect(isIgnoredChatAuthor(" nightbot ")).toBe(true);
     expect(isIgnoredChatAuthor("StreamElements")).toBe(true);
     expect(isIgnoredChatAuthor(" streamelements ")).toBe(true);
+    expect(isIgnoredChatAuthor("ReYohoho")).toBe(true);
+    expect(isIgnoredChatAuthor(" reyoHOHO ")).toBe(true);
     expect(isIgnoredChatAuthor("RealViewer")).toBe(false);
   });
 

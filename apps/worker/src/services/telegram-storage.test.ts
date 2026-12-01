@@ -527,6 +527,16 @@ else printf jpeg; fi
     expect(apiMock.copyMessage).not.toHaveBeenCalled();
   });
 
+  it("does not publish an already stored asset attributed to an ignored author", async () => {
+    const { publishStoredTelegramMedia } = await import("./telegram-storage.js");
+    await publishStoredTelegramMedia({ id: "ignored", visibility: "public", telegramChatId: "-100storage", telegramMessageId: 1,
+      telegramFileId: "photo", telegramFileIds: [], publicTelegramChatId: null, publicTelegramMessageId: null,
+      telegramIsAnimation: false, publicHasSpoiler: false, mimeType: "image/jpeg", mediaType: "image",
+    }, { streamerLogin: "streamer", authorName: "ReYohoho", messageText: "https://example.com/a.jpg", streamStartedAt: new Date(), skipTelegramPublic: false });
+    expect(apiMock.copyMessage).not.toHaveBeenCalled();
+    expect(prismaMock.asset.updateMany).not.toHaveBeenCalled();
+  });
+
   it("keeps Unicode letters in the public sender hashtag", async () => {
     apiMock.copyMessage.mockResolvedValue({ message_id: 2 });
     const { publishStoredTelegramMedia } = await import("./telegram-storage.js");

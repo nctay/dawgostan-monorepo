@@ -190,6 +190,55 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     } finally { env.TELEGRAM_PUBLIC_CHANNEL_ID = previous; }
   }, 15_000);
 
+  it("stops reconciling a superseded forum and routes only new channel-window posts", async () => {
+    const { prisma } = await import("../prisma.js");
+    const cutover = new Date("2026-11-30T12:45:00Z");
+    await event({ endsAt: cutover });
+    await prisma.archiveEvent.update({ where: { id: "nasral" }, data: { supersededAt: cutover } });
+    await prisma.archiveEvent.create({ data: { id: "nasral-channel", name: "NASRAL", chatId: "-100400", startsAt: cutover,
+      roster: roster.map(person => ({ ...person, messageThreadId: 0 })) } });
+    await post({ at: new Date(+cutover - 1) });
+    const accepted = await post({ at: cutover });
+    const { processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await deliver();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ chat_id: "-100400" });
+    expect(requests[0]).not.toHaveProperty("message_thread_id");
+    expect(await prisma.topicDelivery.findMany()).toMatchObject([{ scope: "nasral-channel:channel", chatPostId: accepted.id, status: "delivered" }]);
+  });
+
+  it("publishes a shared asset once into a channel without any thread ID and excludes ignored authors", async () => {
+    await event({ roster: roster.map(person => ({ ...person, messageThreadId: 0 })) });
+    const { prisma } = await import("../prisma.js");
+    const ignored = await post();
+    await prisma.chatPost.update({ where: { id: ignored.id }, data: { authorName: "ReYohoho", publicRetryAt: new Date() } });
+    const allowed = await post({ platform: "wtv", externalId: "wtv:789", login: "bob", assetId: ignored.assetId! });
+    const secondIgnored = await post();
+    await prisma.chatPost.update({ where: { id: secondIgnored.id }, data: { authorName: "reYOhoho" } });
+    const { processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await deliver();
+    await processEventRouting(); await deliver();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ chat_id: "-100300", caption: expect.stringContaining("#bob_stream") });
+    expect(requests[0]).not.toHaveProperty("message_thread_id");
+    expect(await prisma.topicDelivery.findMany()).toMatchObject([{ scope: "nasral:channel", messageThreadId: 0, chatPostId: allowed.id, status: "delivered" }]);
+  });
+
+  it("cancels a queued ignored author before sending while a permitted sibling can take the same claim", async () => {
+    const { prisma } = await import("../prisma.js");
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const source = await post();
+    await enqueueTopicDelivery({ scope: "nasral:channel", destination: { chatId: "-100300", messageThreadId: 0 }, assetId: source.assetId!, chatPostId: source.id });
+    await prisma.chatPost.update({ where: { id: source.id }, data: { authorName: "ReYohoho" } });
+    await processTopicDeliveries();
+    expect(requests).toHaveLength(0);
+    const permitted = await post({ assetId: source.assetId! });
+    await enqueueTopicDelivery({ scope: "nasral:channel", destination: { chatId: "-100300", messageThreadId: 0 }, assetId: source.assetId!, chatPostId: permitted.id });
+    await processTopicDeliveries();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toHaveProperty("message_thread_id");
+  });
+
   it("routes every public reference joining a private source's single download, stored URL and hash reuse", async () => {
     await event();
     const { prisma } = await import("../prisma.js");
