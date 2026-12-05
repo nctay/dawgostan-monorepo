@@ -40,18 +40,6 @@
       ]
     },
     {
-      "id": "dawgonosik",
-      "name": "Dawgonosik",
-      "messageThreadId": 0,
-      "accounts": [
-        {
-          "platform": "twitch",
-          "login": "dawgonosik",
-          "externalId": "189848261"
-        }
-      ]
-    },
-    {
       "id": "nenormova",
       "name": "nenormova",
       "messageThreadId": 0,
