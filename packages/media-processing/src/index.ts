@@ -34,10 +34,10 @@ export async function normalizePhotoForTelegram(
   mimeType: string | undefined,
   options: ProcessOptions,
 ): Promise<{ filePath: string; mimeType: string | undefined }> {
-  const { stdout } = await execFileAsync("magick", ["identify", "-format", "%w %h", `${inputPath}[0]`], {
+  const { stdout } = await execFileAsync("magick", ["identify", "-format", "%w %h %m", `${inputPath}[0]`], {
     timeout: Math.min(options.timeoutMs, 10_000),
   });
-  const [rawWidth, rawHeight] = stdout.trim().split(/\s+/);
+  const [rawWidth, rawHeight, format] = stdout.trim().split(/\s+/);
   const width = Number(rawWidth);
   const height = Number(rawHeight);
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
@@ -45,7 +45,7 @@ export async function normalizePhotoForTelegram(
   }
 
   const fitted = fitTelegramPhotoDimensions(width, height);
-  if (fitted.contentWidth === width && fitted.contentHeight === height && fitted.canvasWidth === width && fitted.canvasHeight === height) {
+  if (format !== "AVIF" && fitted.contentWidth === width && fitted.contentHeight === height && fitted.canvasWidth === width && fitted.canvasHeight === height) {
     return { filePath: inputPath, mimeType };
   }
 
@@ -56,7 +56,7 @@ export async function normalizePhotoForTelegram(
     args.push("-background", "white", "-gravity", "center", "-extent", `${fitted.canvasWidth}x${fitted.canvasHeight}`);
   }
   args.push(outputPath);
-  console.log(`[image] resizing for Telegram input=${width}x${height} output=${fitted.canvasWidth}x${fitted.canvasHeight}`);
+  console.log(`[image] normalizing for Telegram input=${width}x${height} output=${fitted.canvasWidth}x${fitted.canvasHeight}`);
   try {
     await runProcess("magick", args, options.timeoutMs);
     return { filePath: outputPath, mimeType: outputMimeType };
@@ -68,7 +68,11 @@ export async function normalizePhotoForTelegram(
 
 export async function convertAnimatedWebpToMp4(inputPath: string, outputPath: string, options: ProcessOptions): Promise<void> {
   try {
-    await runProcess("magick", [inputPath, "-coalesce", outputPath], options.timeoutMs);
+    // The H.264 delegate needs even dimensions and can silently omit the output otherwise.
+    await runProcess("magick", [
+      inputPath, "-coalesce", "-background", "black", "-extent", "%[fx:ceil(w/2)*2]x%[fx:ceil(h/2)*2]", outputPath,
+    ], options.timeoutMs);
+    await readVideoDuration(outputPath, options.timeoutMs);
   } catch (error) {
     await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
     throw error;
