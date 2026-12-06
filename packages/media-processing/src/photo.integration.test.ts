@@ -49,4 +49,25 @@ describe.skipIf(!hasAvifDecoder)("AVIF photos for Telegram", () => {
 
     await expect(normalizePhotoForTelegram(inputPath, mimeType, { timeoutMs: 10_000 })).resolves.toEqual({ filePath: inputPath, mimeType });
   });
+
+  it.each(["image/avif", "application/octet-stream"])("keeps all animated AVIF frames with MIME %s", async mimeType => {
+    // ffmpeg testsrc2, 64x48 at 4 fps for one second; includes a separate still-image stream.
+    const inputPath = path.join(directory, "archive-media-animation");
+    await fs.copyFile(new URL("./fixtures/animated.avif", import.meta.url), inputPath);
+    let outputPath: string | undefined;
+    try {
+      const result = await normalizePhotoForTelegram(inputPath, mimeType, { timeoutMs: 10_000 });
+      outputPath = result.filePath;
+      const { stdout } = await execFileAsync("ffprobe", [
+        "-v", "error", "-show_entries", "stream=codec_name,pix_fmt,width,height,nb_frames,duration", "-of", "json", result.filePath,
+      ]);
+      expect(JSON.parse(stdout).streams).toEqual([expect.objectContaining({
+        codec_name: "h264", pix_fmt: "yuv420p", width: 64, height: 48, nb_frames: "4", duration: "1.000000",
+      })]);
+      expect(result).toMatchObject({ mimeType: "video/mp4", telegramSendAsAnimation: true });
+      expect(await fs.readdir(directory)).toEqual([path.basename(inputPath)]);
+    } finally {
+      if (outputPath && outputPath !== inputPath) await fs.rm(outputPath, { force: true });
+    }
+  });
 });

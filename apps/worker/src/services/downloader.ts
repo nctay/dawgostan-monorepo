@@ -716,6 +716,11 @@ async function finalizeDownload(filePath: string, mediaType: "image" | "video", 
         finalOriginalMimeType = normalizedPhoto.mimeType;
         await fs.promises.rm(inputPath, { force: true }).catch(() => undefined);
       }
+      if (normalizedPhoto.telegramSendAsAnimation) {
+        finalMediaType = "video";
+        telegramSendAsAnimation = true;
+        alreadyProcessedVideo = true;
+      }
     }
 
     const needsVideoConversion = finalMediaType === "video" && !alreadyProcessedVideo && !(await isTelegramMp4(finalPath, finalOriginalMimeType));

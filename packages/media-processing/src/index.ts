@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 type ProcessOptions = { timeoutMs: number };
-type TranscodeOptions = ProcessOptions & { targetBytes?: number };
+type TranscodeOptions = ProcessOptions & { targetBytes?: number; videoStreamIndex?: number };
 
 export function fitTelegramPhotoDimensions(width: number, height: number) {
   let canvasWidth = width;
@@ -33,7 +33,7 @@ export async function normalizePhotoForTelegram(
   inputPath: string,
   mimeType: string | undefined,
   options: ProcessOptions,
-): Promise<{ filePath: string; mimeType: string | undefined }> {
+): Promise<{ filePath: string; mimeType: string | undefined; telegramSendAsAnimation?: boolean }> {
   const { stdout } = await execFileAsync("magick", ["identify", "-format", "%w %h %m", `${inputPath}[0]`], {
     timeout: Math.min(options.timeoutMs, 10_000),
   });
@@ -49,17 +49,34 @@ export async function normalizePhotoForTelegram(
     return { filePath: inputPath, mimeType };
   }
 
-  const outputMimeType = mimeType?.split(";")[0]?.trim().toLowerCase() === "image/jpeg" ? "image/jpeg" : "image/png";
-  const outputPath = path.join(os.tmpdir(), `dawgostan-image-${crypto.randomUUID()}.${outputMimeType === "image/jpeg" ? "jpg" : "png"}`);
-  const args = [inputPath, "-resize", `${fitted.contentWidth}x${fitted.contentHeight}!`];
+  let videoStreamIndex: number | undefined;
+  if (format === "AVIF") {
+    const { stdout } = await execFileAsync("ffprobe", [
+      "-v", "error", "-select_streams", "v", "-show_entries", "stream=index,nb_frames", "-of", "json", inputPath,
+    ], { timeout: options.timeoutMs });
+    const metadata = JSON.parse(stdout) as { streams?: Array<{ index: number; nb_frames?: string }> };
+    // AVIF can expose a still cover before its animation track.
+    videoStreamIndex = metadata.streams?.find(stream => Number(stream.nb_frames) > 1 && Number.isInteger(stream.index) && stream.index >= 0)?.index;
+  }
+
+  const outputMimeType = videoStreamIndex !== undefined ? "video/mp4" : mimeType?.split(";")[0]?.trim().toLowerCase() === "image/jpeg" ? "image/jpeg" : "image/png";
+  const extension = videoStreamIndex !== undefined ? "mp4" : outputMimeType === "image/jpeg" ? "jpg" : "png";
+  const outputPath = path.join(os.tmpdir(), `dawgostan-image-${crypto.randomUUID()}.${extension}`);
+  const args = [`${inputPath}[0]`, "-resize", `${fitted.contentWidth}x${fitted.contentHeight}!`];
   if (fitted.contentWidth !== fitted.canvasWidth || fitted.contentHeight !== fitted.canvasHeight) {
     args.push("-background", "white", "-gravity", "center", "-extent", `${fitted.canvasWidth}x${fitted.canvasHeight}`);
   }
   args.push(outputPath);
   console.log(`[image] normalizing for Telegram input=${width}x${height} output=${fitted.canvasWidth}x${fitted.canvasHeight}`);
   try {
-    await runProcess("magick", args, options.timeoutMs);
-    return { filePath: outputPath, mimeType: outputMimeType };
+    if (videoStreamIndex !== undefined) {
+      await transcodeForTelegram(inputPath, outputPath, { ...options, videoStreamIndex });
+      await readVideoDuration(outputPath, options.timeoutMs);
+    } else {
+      await runProcess("magick", args, options.timeoutMs);
+    }
+    if ((await fs.promises.stat(outputPath)).size === 0) throw new Error("Image conversion produced an empty file");
+    return { filePath: outputPath, mimeType: outputMimeType, ...(videoStreamIndex !== undefined ? { telegramSendAsAnimation: true } : {}) };
   } catch (error) {
     await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
     throw error;
@@ -87,7 +104,7 @@ export async function transcodeForTelegram(inputPath: string, outputPath: string
       "-i",
       inputPath,
       "-map",
-      "0:v:0",
+      options.videoStreamIndex !== undefined ? `0:${options.videoStreamIndex}` : "0:v:0",
       "-sn",
       "-dn",
       "-vf",

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { classifyNsfw } from "@dawgostan/nsfw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpError } from "grammy";
-import { convertAnimatedWebpToMp4, transcodeForTelegram } from "@dawgostan/media-processing";
+import { convertAnimatedWebpToMp4, normalizePhotoForTelegram, transcodeForTelegram } from "@dawgostan/media-processing";
 
 const prismaMock = vi.hoisted(() => ({
   $queryRaw: vi.fn(),
@@ -469,6 +469,39 @@ if (args.includes("--dump-json")) {
       expect(storeTelegramMediaMock).toHaveBeenCalledOnce();
     } finally {
       fetchMock.mockRestore();
+    }
+  });
+
+  it("stores a normalized animated AVIF as a Telegram animation and cleans its files", async () => {
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "avif-download-test-"));
+    const job = await prismaMock.downloadJob.findUnique();
+    prismaMock.downloadJob.findUnique.mockResolvedValue({ ...job, url: "https://cdn.example/animation.avif" });
+    const network = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("AVIF sequence", { headers: { "content-type": "image/avif" } }));
+    vi.spyOn(os, "tmpdir").mockReturnValue(directory);
+    vi.mocked(normalizePhotoForTelegram).mockImplementationOnce(async inputPath => {
+      const filePath = path.join(directory, "animation.mp4");
+      await fs.promises.writeFile(filePath, "converted animation");
+      expect(await fs.promises.readFile(inputPath, "utf8")).toBe("AVIF sequence");
+      return { filePath, mimeType: "video/mp4", telegramSendAsAnimation: true };
+    });
+    storeTelegramMediaMock.mockImplementationOnce(async filePath => {
+      expect(await fs.promises.readdir(directory)).toEqual(["animation.mp4"]);
+      expect(await fs.promises.readFile(filePath, "utf8")).toBe("converted animation");
+      return storedMedia;
+    });
+    try {
+      const { processDownloadQueue, waitForDownloadQueue } = await import("./downloader.js");
+      processDownloadQueue();
+      await waitForDownloadQueue();
+
+      expect(storeTelegramMediaMock).toHaveBeenCalledWith(expect.any(String), "video/mp4", "video", expect.objectContaining({ telegramSendAsAnimation: true }));
+      expect(publishStoredTelegramMediaMock).toHaveBeenCalledOnce();
+      expect(transcodeForTelegram).not.toHaveBeenCalled();
+      expect(await fs.promises.readdir(directory)).toEqual([]);
+    } finally {
+      network.mockRestore();
+      vi.mocked(os.tmpdir).mockRestore();
+      await fs.promises.rm(directory, { recursive: true, force: true });
     }
   });
 
