@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { telegramFetch } from "@dawgostan/core/telegram-fetch";
 import { Bot, InputFile } from "grammy";
 import type { Message } from "grammy/types";
+import xxhash from "xxhash-wasm";
 import { env, privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
@@ -11,6 +12,7 @@ import { isIgnoredChatAuthor, stripSkipTelegramPublicTag } from "./chat-filter.j
 import { SerialRateLimiter } from "./rate-limit.js";
 import { isOriginalPublicSource } from "./public-source.js";
 
+const { h64ToString } = await xxhash();
 let bot: Bot | null = null;
 const storageSendLimiter = new SerialRateLimiter(1100);
 export const publicChannelSendLimiter = new SerialRateLimiter(1100);
@@ -85,16 +87,22 @@ function telegramBot(): Bot {
   return bot;
 }
 
-export async function storeTelegramMedia(filePath: string, mimeType: string, mediaType: "image" | "video", metadata: StoreMediaMetadata): Promise<StoredMedia> {
-  if (!env.TELEGRAM_STORAGE_CHAT_ID) throw new Error("TELEGRAM_STORAGE_CHAT_ID is not configured");
-
+function storageCaption(metadata: StoreMediaMetadata): string {
+  const urlTag = `#${h64ToString(metadata.originalUrl, 0n).toUpperCase()}`;
   const caption = [
     `streamer=${metadata.streamerLogin}`,
     `session=${metadata.streamSessionId}`,
     `asset=${metadata.assetId}`,
     `sha256=${metadata.sha256}`,
-    metadata.normalizedUrl,
+    metadata.originalUrl,
   ].join("\n");
+  return `${truncate(caption, 1024 - urlTag.length - 1)}\n${urlTag}`;
+}
+
+export async function storeTelegramMedia(filePath: string, mimeType: string, mediaType: "image" | "video", metadata: StoreMediaMetadata): Promise<StoredMedia> {
+  if (!env.TELEGRAM_STORAGE_CHAT_ID) throw new Error("TELEGRAM_STORAGE_CHAT_ID is not configured");
+
+  const caption = storageCaption(metadata);
 
   const input = new InputFile(filePath, fileName(filePath, mimeType, mediaType));
   const videoMetadata = mediaType === "video"
@@ -138,13 +146,7 @@ export async function storeTelegramMediaGroup(files: Array<{ filePath: string; m
   if (!env.TELEGRAM_STORAGE_CHAT_ID) throw new Error("TELEGRAM_STORAGE_CHAT_ID is not configured");
   if (files.length < 2) throw new Error("Telegram media group requires at least two files");
 
-  const caption = [
-    `streamer=${metadata.streamerLogin}`,
-    `session=${metadata.streamSessionId}`,
-    `asset=${metadata.assetId}`,
-    `sha256=${metadata.sha256}`,
-    metadata.normalizedUrl,
-  ].join("\n");
+  const caption = storageCaption(metadata);
   const messages: Array<Message.PhotoMessage | Message.VideoMessage> = [];
   for (let offset = 0; offset < files.length; offset += telegramMediaGroupMaxItems) {
     const batch = files.slice(offset, offset + telegramMediaGroupMaxItems);

@@ -68,6 +68,65 @@ describe("Telegram media spoilers", () => {
     expect(apiMock.sendPhoto.mock.calls[0]?.[2]).not.toHaveProperty("has_spoiler");
   });
 
+  it.each([
+    [
+      "signed Discord URL",
+      "https://media.discordapp.net/attachments/1233136858679083018/1579154604703350935/image.png?ex=6b16cdd5&is=6b157c55&hm=b2f7664f5a89008aaacb3fefdd7e01c3c9e870cf91a0e5dd0742684fb465da06&format=webp&quality=lossless",
+      "https://media.discordapp.net/attachments/1233136858679083018/1579154604703350935/image.png?format=webp&quality=lossless",
+      "#DE5E9E35ADDFAC17",
+    ],
+    ["leading-zero hash", "https://example.com/19.png", "https://example.com/19.png", "#0DEAD815DA9A9083"],
+    [
+      "UTF-8 URL",
+      "https://example.com/картинка.png?text=привет",
+      new URL("https://example.com/картинка.png?text=привет").href,
+      "#43E2648212756F58",
+    ],
+  ])("tags archive photos using xxHash64 of the original %s", async (_name, originalUrl, normalizedUrl, tag) => {
+    const { storeTelegramMedia } = await import("./telegram-storage.js");
+
+    await storeTelegramMedia("/dev/null", "image/jpeg", "image", {
+      originalUrl,
+      normalizedUrl,
+      sha256: "hash",
+      streamerLogin: "streamer",
+      streamerDisplayName: "Streamer",
+      streamStartedAt: new Date("2026-09-07T18:00:00Z"),
+      streamSessionId: "session",
+      assetId: "asset",
+      authorName: "Viewer",
+      messageText: originalUrl,
+      skipTelegramPublic: false,
+    });
+
+    const caption = apiMock.sendPhoto.mock.calls[0]?.[2]?.caption;
+    expect(apiMock.sendPhoto.mock.calls[0]?.[0]).toBe("-100storage");
+    expect(caption).toContain(`\n${originalUrl}\n${tag}`);
+  });
+
+  it("keeps the URL hashtag when a long archive caption must be truncated", async () => {
+    const { storeTelegramMedia } = await import("./telegram-storage.js");
+    const url = `https://example.com/image.jpg?${"x".repeat(2000)}`;
+
+    await storeTelegramMedia("/dev/null", "image/jpeg", "image", {
+      originalUrl: url,
+      normalizedUrl: url,
+      sha256: "hash",
+      streamerLogin: "streamer",
+      streamerDisplayName: "Streamer",
+      streamStartedAt: new Date("2026-09-07T18:00:00Z"),
+      streamSessionId: "session",
+      assetId: "asset",
+      authorName: "Viewer",
+      messageText: url,
+      skipTelegramPublic: false,
+    });
+
+    const caption = apiMock.sendPhoto.mock.calls[0]?.[2]?.caption;
+    expect(caption).toHaveLength(1024);
+    expect(caption).toContain("...\n#3A62C69C535B638E");
+  });
+
   it("lets grammY open the media file when the request is sent", async () => {
     const { storeTelegramMedia } = await import("./telegram-storage.js");
 
@@ -111,6 +170,7 @@ describe("Telegram media spoilers", () => {
     });
 
     expect(stored.telegramFileId).toBe("document-file");
+    expect(apiMock.sendAnimation.mock.calls[0]?.[2]?.caption).toContain("\n#6B996FA130BC6451");
   });
 
   it("stores an image album as one Telegram media group", async () => {
@@ -142,6 +202,8 @@ describe("Telegram media spoilers", () => {
 
     expect(apiMock.sendMediaGroup).toHaveBeenCalledOnce();
     expect(apiMock.sendMediaGroup.mock.calls[0]?.[1]).toHaveLength(2);
+    expect(apiMock.sendMediaGroup.mock.calls[0]?.[1][0].caption).toContain("\n#3F71F17CC100D05A");
+    expect(apiMock.sendMediaGroup.mock.calls[0]?.[1][1]).not.toHaveProperty("caption");
     expect(stored.telegramMessageIds).toEqual([10, 11]);
     expect(stored.telegramFileIds).toEqual(["file-1", "file-2"]);
   });
