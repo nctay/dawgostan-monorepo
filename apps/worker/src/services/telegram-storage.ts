@@ -415,12 +415,12 @@ export async function publishDeletedChatMessage(metadata: DeletedChatMessageMeta
   return { telegramChatId: String(sent.chat.id), telegramMessageId: sent.message_id };
 }
 
-export function publicChannelCaption(metadata: PublicTelegramMediaMetadata): string {
+export function publicChannelCaption(metadata: PublicTelegramMediaMetadata, options: { omitStreamerTag?: boolean } = {}): string {
   const streamerTag = hashtag(`${metadata.streamerLogin}_stream`);
   const dateTag = hashtag(`date_${formatStreamDateTag(metadata.streamStartedAt)}`);
   const senderTag = hashtag(`user_${metadata.sourcePlatform === "kick" ? "k_" : ""}${metadata.authorName}`);
   const text = stripSkipTelegramPublicTag(stripUrls(metadata.messageText));
-  const prefix = `${streamerTag} ${dateTag} ${senderTag}`;
+  const prefix = options.omitStreamerTag ? `${dateTag} ${senderTag}` : `${streamerTag} ${dateTag} ${senderTag}`;
   return truncate(text ? `${prefix}: ${text}` : prefix, 1000);
 }
 

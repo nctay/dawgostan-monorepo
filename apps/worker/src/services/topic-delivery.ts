@@ -4,6 +4,7 @@ import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
 import { isIgnoredChatAuthor } from "./chat-filter.js";
 import { publicChannelCaption, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
+import { eventRosterSchema } from "./archive-event-config.js";
 
 type Destination = { chatId: string; messageThreadId: number };
 export type TopicDeliveryInput = { scope: string; destination: Destination; chatPostId: string; assetId: string };
@@ -106,6 +107,20 @@ async function reserveBatch(id: string) {
       await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", nextAttemptAt: null, lastError: "Destination has been retired" } });
       return;
     }
+    const event = delivery.messageThreadId === 0 && delivery.scope.endsWith(":channel")
+      ? await tx.archiveEvent.findUnique({ where: { id: delivery.scope.slice(0, -":channel".length) }, select: { chatId: true, roster: true } }) : null;
+    const personalChannel = event?.chatId === delivery.chatId && eventRosterSchema.parse(event.roster).some(person => person.personalChannel);
+    if (personalChannel) {
+      // A due live post cannot pass older scheduled history or an unfinished album.
+      const head = await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId, destinationRetired: false,
+        status: { in: ["pending", "sending", "failed", "unknown"] } },
+        orderBy: [{ chatPost: { postedAt: "asc" } }, { chatPostId: "asc" }, { id: "asc" }], select: { id: true, nextAttemptAt: true } });
+      if (head && head.id !== id) {
+        await tx.topicDelivery.update({ where: { id }, data: { status: "pending",
+          nextAttemptAt: head.nextAttemptAt && head.nextAttemptAt > now ? head.nextAttemptAt : new Date(now.getTime() + (head.nextAttemptAt ? 1100 : 30_000)) } });
+        return;
+      }
+    }
     const post = await allowedPost(tx, delivery.chatPostId, delivery.assetId);
     if (!post) {
       await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", lastError: "Source is no longer eligible for public delivery" } });
@@ -136,7 +151,7 @@ async function reserveBatch(id: string) {
     const attempt = await tx.topicDeliveryAttempt.create({ data: { deliveryId: id, fileOffset: delivery.nextFileOffset, itemCount, startedAt: now } });
     await tx.topicDeliveryGroup.update({ where: { chatId: delivery.chatId }, data: { nextSendAt: new Date(now.getTime() + 1100) } });
     const caption = publicChannelCaption({ ...post, streamerLogin: post.streamSession.streamer.login,
-      sourcePlatform: post.streamSession.streamer.platform, streamStartedAt: post.streamSession.startedAt });
+      sourcePlatform: post.streamSession.streamer.platform, streamStartedAt: post.streamSession.startedAt }, { omitStreamerTag: personalChannel });
     return { delivery, attempt, asset: post.asset, caption };
   });
 }

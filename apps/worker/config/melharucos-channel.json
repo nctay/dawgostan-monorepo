@@ -1,0 +1,14 @@
+{
+  "id": "melharucos-channel",
+  "name": "melharucos personal archive",
+  "chatId": "-1005703367242",
+  "roster": [
+    {
+      "id": "melharucos",
+      "name": "melharucos",
+      "messageThreadId": 0,
+      "personalChannel": true,
+      "accounts": [{ "platform": "twitch", "externalId": "26819117", "login": "melharucos" }]
+    }
+  ]
+}
