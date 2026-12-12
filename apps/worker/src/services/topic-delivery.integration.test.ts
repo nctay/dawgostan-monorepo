@@ -193,12 +193,14 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
       { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
     ] } });
-    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let startResponse!: () => void, releaseResponse!: () => void;
+    const started = new Promise<void>(resolve => { startResponse = resolve; });
+    const release = new Promise<void>(resolve => { releaseResponse = resolve; });
     serve.mockImplementationOnce(async (req, res) => {
       let body = ""; for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body) as Record<string, unknown>;
       requests.push({ method: req.url!.split("/").pop()!, body: parsed });
-      started.resolve(); await release.promise;
+      startResponse(); await release;
       res.end(JSON.stringify({ ok: true, result: Array.from({ length: 10 }, (_, i) => ({ message_id: 100 + i })) }));
     });
     const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
@@ -207,11 +209,11 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const first = processTopicDeliveries();
     try {
-      await started.promise;
+      await started;
       await enqueueTopicDelivery({ ...input, chatPostId: older.id, assetId: older.assetId! });
       advance(); await processTopicDeliveries();
       expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup"]);
-    } finally { release.resolve(); await first; }
+    } finally { releaseResponse(); await first; }
     advance(30_001); await processTopicDeliveries();
     advance(); await processTopicDeliveries();
     expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
