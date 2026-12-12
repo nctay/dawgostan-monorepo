@@ -123,6 +123,27 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await (await import("./event-routing.js")).processEventRouting(); await deliver();
     expect(requests).toHaveLength(2);
   });
+  it("enqueues a stored personal backlog chronologically across the 50-post routing limit", async () => {
+    const { prisma } = await import("../prisma.js");
+    await event({ roster: [{ ...roster[0]!, messageThreadId: 0, personalChannel: true }] });
+    for (let index = 0; index < 55; index++) {
+      const url = `https://media.example/ordered-${index}.jpg`;
+      const asset = await prisma.asset.create({ data: { id: `ordered-${String(index).padStart(3, "0")}`, originalUrl: url, normalizedUrl: url,
+        status: "stored", telegramChatId: "-100", telegramMessageId: 55 - index } });
+      await post({ assetId: asset.id, at: new Date(startsAt.getTime() + (55 - index) * 1000) });
+    }
+    const { processEventRouting } = await import("./event-routing.js");
+    const { processTopicDeliveries } = await import("./topic-delivery.js");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await processEventRouting();
+    vi.setSystemTime(Date.now() + 1000);
+    await processTopicDeliveries();
+    expect(requests.map(request => request.message_id)).toEqual([1]);
+    await processEventRouting();
+    for (let index = 0; index < 55; index++) { vi.setSystemTime(Date.now() + 3101); await processTopicDeliveries(); }
+    expect(requests.map(request => request.message_id)).toEqual(Array.from({ length: 55 }, (_, i) => i + 1));
+  }, 15_000);
+
   it.each(["twitch", "wtv", "kick"] as const)("keeps event-only %s media out of the original channel and preserves dual publishing for ENV sources", async platform => {
     const { prisma } = await import("../prisma.js");
     const { env } = await import("../env.js");

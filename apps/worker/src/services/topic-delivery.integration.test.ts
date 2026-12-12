@@ -164,6 +164,26 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests[0]!.body.caption).toContain("_stream #date_");
   });
 
+  it("finishes a started personal album before a newly queued older post", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const album = await storedPost({ parts: 12, text: "https://media.example/album album" });
+    const older = await storedPost({ text: "https://media.example/older older" });
+    await prisma.chatPost.update({ where: { id: older.id }, data: { postedAt: new Date("2026-11-29T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    await enqueueTopicDelivery({ ...input, chatPostId: album.id, assetId: album.assetId! });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await processTopicDeliveries();
+    await enqueueTopicDelivery({ ...input, chatPostId: older.id, assetId: older.assetId! });
+    advance(); await processTopicDeliveries();
+    advance(); await processTopicDeliveries();
+    expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
+  });
+
   it.each(["private", "skip", "hidden", "blocked", "wrong_asset"])("does not authorize an asset from a %s source", async kind => {
     accept();
     const { prisma } = await import("../prisma.js");

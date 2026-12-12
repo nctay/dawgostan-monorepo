@@ -111,10 +111,10 @@ async function reserveBatch(id: string) {
       ? await tx.archiveEvent.findUnique({ where: { id: delivery.scope.slice(0, -":channel".length) }, select: { chatId: true, roster: true } }) : null;
     const personalChannel = event?.chatId === delivery.chatId && eventRosterSchema.parse(event.roster).some(person => person.personalChannel);
     if (personalChannel) {
-      // A due live post cannot pass older scheduled history or an unfinished album.
+      // Finish started/uncertain media before an older late arrival; otherwise drain oldest first.
       const head = await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId, destinationRetired: false,
         status: { in: ["pending", "sending", "failed", "unknown"] } },
-        orderBy: [{ chatPost: { postedAt: "asc" } }, { chatPostId: "asc" }, { id: "asc" }], select: { id: true, nextAttemptAt: true } });
+        orderBy: [{ hadUncertainOutcome: "desc" }, { nextFileOffset: "desc" }, { chatPost: { postedAt: "asc" } }, { chatPostId: "asc" }, { id: "asc" }], select: { id: true, nextAttemptAt: true } });
       if (head && head.id !== id) {
         await tx.topicDelivery.update({ where: { id }, data: { status: "pending",
           nextAttemptAt: head.nextAttemptAt && head.nextAttemptAt > now ? head.nextAttemptAt : new Date(now.getTime() + (head.nextAttemptAt ? 1100 : 30_000)) } });
