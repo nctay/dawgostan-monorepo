@@ -186,6 +186,9 @@ describe("twitch chat command filtering", () => {
     expect(isIgnoredChatAuthor("RateCommunity")).toBe(true);
     expect(isIgnoredChatAuthor(" ratecommunity ")).toBe(true);
     expect(isIgnoredChatAuthor("RateCommunityViewer")).toBe(false);
+    expect(isIgnoredChatAuthor("BOTDUCTOR")).toBe(true);
+    expect(isIgnoredChatAuthor(" botductor ")).toBe(true);
+    expect(isIgnoredChatAuthor("BOTDUCTORViewer")).toBe(false);
     expect(isIgnoredChatAuthor("ReYohoho")).toBe(true);
     expect(isIgnoredChatAuthor(" reyoHOHO ")).toBe(true);
     expect(isIgnoredChatAuthor("RealViewer")).toBe(false);
