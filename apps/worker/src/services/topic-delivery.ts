@@ -112,7 +112,9 @@ async function reserveBatch(id: string) {
     const personalChannel = event?.chatId === delivery.chatId && eventRosterSchema.parse(event.roster).some(person => person.personalChannel);
     if (personalChannel) {
       // Finish started/uncertain media before an older late arrival; otherwise drain oldest first.
-      const head = await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId, destinationRetired: false,
+      const inFlight = await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId,
+        id: { not: id }, status: "sending", destinationRetired: false }, select: { id: true, nextAttemptAt: true } });
+      const head = inFlight ?? await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId, destinationRetired: false,
         status: { in: ["pending", "sending", "failed", "unknown"] } },
         orderBy: [{ hadUncertainOutcome: "desc" }, { nextFileOffset: "desc" }, { chatPost: { postedAt: "asc" } }, { chatPostId: "asc" }, { id: "asc" }], select: { id: true, nextAttemptAt: true } });
       if (head && head.id !== id) {

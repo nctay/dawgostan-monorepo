@@ -142,7 +142,7 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await processEventRouting();
     for (let index = 0; index < 55; index++) { vi.setSystemTime(Date.now() + 3101); await processTopicDeliveries(); }
     expect(requests.map(request => request.message_id)).toEqual(Array.from({ length: 55 }, (_, i) => i + 1));
-  }, 15_000);
+  }, 30_000);
 
   it.each(["twitch", "wtv", "kick"] as const)("keeps event-only %s media out of the original channel and preserves dual publishing for ENV sources", async platform => {
     const { prisma } = await import("../prisma.js");

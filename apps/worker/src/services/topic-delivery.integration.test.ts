@@ -184,6 +184,39 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
   });
 
+  it("holds a concurrent personal processor while the first album request is in flight", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const album = await storedPost({ parts: 12 });
+    const older = await storedPost();
+    await prisma.chatPost.update({ where: { id: older.id }, data: { postedAt: new Date("2026-11-29T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    serve.mockImplementationOnce(async (req, res) => {
+      let body = ""; for await (const chunk of req) body += chunk;
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      requests.push({ method: req.url!.split("/").pop()!, body: parsed });
+      started.resolve(); await release.promise;
+      res.end(JSON.stringify({ ok: true, result: Array.from({ length: 10 }, (_, i) => ({ message_id: 100 + i })) }));
+    });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    await enqueueTopicDelivery({ ...input, chatPostId: album.id, assetId: album.assetId! });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = processTopicDeliveries();
+    try {
+      await started.promise;
+      await enqueueTopicDelivery({ ...input, chatPostId: older.id, assetId: older.assetId! });
+      advance(); await processTopicDeliveries();
+      expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup"]);
+    } finally { release.resolve(); await first; }
+    advance(30_001); await processTopicDeliveries();
+    advance(); await processTopicDeliveries();
+    expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
+  });
+
   it.each(["private", "skip", "hidden", "blocked", "wrong_asset"])("does not authorize an asset from a %s source", async kind => {
     accept();
     const { prisma } = await import("../prisma.js");
