@@ -16,8 +16,10 @@ const accountSchema = z.object({
 });
 export const eventRosterSchema = z.array(z.object({
   id: eventIdSchema, name: z.string().trim().min(1).max(128), messageThreadId: z.number().int().nonnegative().max(2_147_483_647),
+  personalChannel: z.literal(true).optional(),
   accounts: z.array(accountSchema).min(1).max(32),
 }).strict()).min(1).max(100).superRefine((roster, ctx) => {
+  if (roster.some(p => p.personalChannel) && (roster.length !== 1 || roster[0]!.messageThreadId !== 0)) ctx.addIssue({ code: "custom", message: "A personal channel requires one participant in a root feed" });
   if (roster.some(p => p.messageThreadId === 0) && roster.some(p => p.messageThreadId > 0)) ctx.addIssue({ code: "custom", message: "Choose one channel feed or separate forum topics" });
   const ids = new Set<string>(), topics = new Set<number>(), accounts = new Set<string>(), logins = new Set<string>();
   for (const participant of roster) {

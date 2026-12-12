@@ -132,6 +132,16 @@ describe.skipIf(!databaseUrl)("archive event configuration on PostgreSQL", () =>
     ] })).rejects.toThrow(/one channel/);
   });
 
+  it("allows personal channel mode only for a single participant in a root feed", async () => {
+    const { archiveEventSchema } = await import("./archive-event-config.js");
+    const person = { id: "alice", name: "Alice", messageThreadId: 0, personalChannel: true,
+      accounts: [{ platform: "twitch", externalId: "1", login: "alice" }] };
+    const config = { id: "personal", name: "Personal", chatId: "-100300", roster: [person] };
+    expect(archiveEventSchema.parse(config).roster[0]!.personalChannel).toBe(true);
+    expect(() => archiveEventSchema.parse({ ...config, roster: [{ ...person, messageThreadId: 11 }] })).toThrow(/personal channel/);
+    expect(() => archiveEventSchema.parse({ ...config, roster: [person, { ...person, id: "bob", accounts: [{ platform: "twitch", externalId: "2", login: "bob" }] }] })).toThrow(/personal channel/);
+  });
+
   it("rejects duplicate topics, ambiguous identities and historical account additions", async () => {
     platformApi();
     const events = await import("./archive-events.js");

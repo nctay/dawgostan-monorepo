@@ -42,6 +42,7 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     const { prisma } = await import("../prisma.js");
     await prisma.topicDelivery.deleteMany();
     await prisma.topicDeliveryGroup.deleteMany();
+    await prisma.archiveEvent.deleteMany();
     await prisma.blockedMedia.deleteMany();
     await prisma.streamer.deleteMany();
     await prisma.asset.deleteMany();
@@ -110,6 +111,112 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     expect(requests[1]!.body.caption).toBe(`#${post.streamSession.streamer.login}_stream #date_2026_11_30 #user_viewer`);
     expect(await getTopicDelivery(first!.id)).toMatchObject({ status: "delivered", messageIds: [200] });
     expect(await getTopicDelivery(second!.id)).toMatchObject({ status: "delivered", messageIds: [300] });
+  });
+
+  it("drains a personal channel chronologically before live posts, including complete albums across restart", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const old = await storedPost({ parts: 12, text: "https://media.example/old old" });
+    const live = await storedPost({ text: "https://media.example/live live" });
+    await prisma.chatPost.update({ where: { id: old.id }, data: { postedAt: new Date("2026-11-30T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    await enqueueTopicDelivery({ ...input, chatPostId: live.id, assetId: live.assetId! });
+    const history = await enqueueTopicDelivery({ ...input, chatPostId: old.id, assetId: old.assetId! });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await prisma.topicDelivery.update({ where: { id: history!.id }, data: { nextAttemptAt: new Date(Date.now() + 5000) } });
+    await processTopicDeliveries();
+    expect(requests).toEqual([]);
+    advance(5001);
+    await processTopicDeliveries();
+    await prisma.$disconnect();
+    vi.resetModules();
+    const restarted = await import("./topic-delivery.js");
+    advance();
+    await restarted.processTopicDeliveries();
+    advance();
+    await restarted.processTopicDeliveries();
+    expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
+    expect((requests[0]!.body.media as Array<{ caption: string }>)[0]!.caption).toBe("#date_2026_11_30 #user_viewer: old");
+    expect(requests[2]!.body.caption).toBe("#date_2026_11_30 #user_viewer: live");
+  });
+
+  it.each(["failed", "unknown"] as const)("holds later personal posts behind a %s head without holding another channel", async status => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const old = await storedPost();
+    const live = await storedPost();
+    await prisma.chatPost.update({ where: { id: old.id }, data: { postedAt: new Date("2026-11-30T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    const head = await enqueueTopicDelivery({ ...input, chatPostId: old.id, assetId: old.assetId! });
+    await prisma.topicDelivery.update({ where: { id: head!.id }, data: { status, nextAttemptAt: null } });
+    await enqueueTopicDelivery({ ...input, chatPostId: live.id, assetId: live.assetId! });
+    await enqueueTopicDelivery({ scope: "other:channel", destination: { chatId: "-100400", messageThreadId: 0 }, chatPostId: live.id, assetId: live.assetId! });
+    await processTopicDeliveries();
+    expect(requests.map(({ body }) => body.chat_id)).toEqual(["-100400"]);
+    expect(requests[0]!.body.caption).toContain("_stream #date_");
+  });
+
+  it("finishes a started personal album before a newly queued older post", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const album = await storedPost({ parts: 12, text: "https://media.example/album album" });
+    const older = await storedPost({ text: "https://media.example/older older" });
+    await prisma.chatPost.update({ where: { id: older.id }, data: { postedAt: new Date("2026-11-29T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    await enqueueTopicDelivery({ ...input, chatPostId: album.id, assetId: album.assetId! });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await processTopicDeliveries();
+    await enqueueTopicDelivery({ ...input, chatPostId: older.id, assetId: older.assetId! });
+    advance(); await processTopicDeliveries();
+    advance(); await processTopicDeliveries();
+    expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
+  });
+
+  it("holds a concurrent personal processor while the first album request is in flight", async () => {
+    accept();
+    const { prisma } = await import("../prisma.js");
+    const album = await storedPost({ parts: 12 });
+    const older = await storedPost();
+    await prisma.chatPost.update({ where: { id: older.id }, data: { postedAt: new Date("2026-11-29T00:00:00Z") } });
+    await prisma.archiveEvent.create({ data: { id: "personal", name: "Personal", chatId: "-100300", startsAt: new Date(), roster: [
+      { id: "viewer", name: "Viewer", messageThreadId: 0, personalChannel: true, accounts: [{ platform: "twitch", externalId: "1", login: "viewer" }] },
+    ] } });
+    let startResponse!: () => void, releaseResponse!: () => void;
+    const started = new Promise<void>(resolve => { startResponse = resolve; });
+    const release = new Promise<void>(resolve => { releaseResponse = resolve; });
+    serve.mockImplementationOnce(async (req, res) => {
+      let body = ""; for await (const chunk of req) body += chunk;
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      requests.push({ method: req.url!.split("/").pop()!, body: parsed });
+      startResponse(); await release;
+      res.end(JSON.stringify({ ok: true, result: Array.from({ length: 10 }, (_, i) => ({ message_id: 100 + i })) }));
+    });
+    const { enqueueTopicDelivery, processTopicDeliveries } = await import("./topic-delivery.js");
+    const input = { scope: "personal:channel", destination: { chatId: "-100300", messageThreadId: 0 } };
+    await enqueueTopicDelivery({ ...input, chatPostId: album.id, assetId: album.assetId! });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = processTopicDeliveries();
+    try {
+      await started;
+      await enqueueTopicDelivery({ ...input, chatPostId: older.id, assetId: older.assetId! });
+      advance(); await processTopicDeliveries();
+      expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup"]);
+    } finally { releaseResponse(); await first; }
+    advance(30_001); await processTopicDeliveries();
+    advance(); await processTopicDeliveries();
+    expect(requests.map(({ method }) => method)).toEqual(["sendMediaGroup", "sendMediaGroup", "copyMessage"]);
   });
 
   it.each(["private", "skip", "hidden", "blocked", "wrong_asset"])("does not authorize an asset from a %s source", async kind => {

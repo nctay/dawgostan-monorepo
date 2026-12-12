@@ -691,6 +691,14 @@ else printf jpeg; fi
     }
   });
 
+  it("omits only the streamer tag for a personal channel caption", async () => {
+    const { publicChannelCaption } = await import("./telegram-storage.js");
+    const metadata = { streamerLogin: "melharucos", streamStartedAt: new Date("2026-12-12T10:00:00Z"),
+      authorName: "Viewer", messageText: "https://example.com/image.jpg hello", skipTelegramPublic: false };
+    expect(publicChannelCaption(metadata, { omitStreamerTag: true })).toBe("#date_2026_12_12 #user_Viewer: hello");
+    expect(publicChannelCaption(metadata)).toBe("#melharucos_stream #date_2026_12_12 #user_Viewer: hello");
+  });
+
   it("releases the publication claim when Telegram rejects the send", async () => {
     apiMock.copyMessage.mockRejectedValue(new Error("Telegram unavailable"));
     const { publishStoredTelegramMedia } = await import("./telegram-storage.js");

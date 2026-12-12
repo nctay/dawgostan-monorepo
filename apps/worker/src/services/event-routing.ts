@@ -19,7 +19,8 @@ export async function processEventRouting(signal?: AbortSignal): Promise<void> {
       });
       // Permission predicates precede DISTINCT: a private first reference cannot hide a public one.
       const posts = await prisma.$queryRaw<Array<{ id: string; assetId: string }>>`
-        SELECT DISTINCT ON (p."assetId") p.id, p."assetId"
+        SELECT selected.id, selected."assetId" FROM (
+        SELECT DISTINCT ON (p."assetId") p.id, p."assetId", p."postedAt"
         FROM chat_posts p JOIN stream_sessions session ON session.id = p."streamSessionId"
         JOIN streamers s ON s.id = session."streamerId" JOIN assets a ON a.id = p."assetId"
         JOIN archive_events current_event ON current_event.id = ${event.id}
@@ -37,7 +38,8 @@ export async function processEventRouting(signal?: AbortSignal): Promise<void> {
             AND NOT (d.status = 'skipped' AND d."nextFileOffset" = 0 AND cardinality(d."messageIds") = 0
               AND NOT d."hadUncertainOutcome" AND NOT EXISTS (SELECT FROM topic_delivery_attempts attempt
                 WHERE attempt."deliveryId" = d.id AND attempt.status IN ('sending', 'delivered', 'unknown'))))
-        ORDER BY p."assetId", p."postedAt", p.id LIMIT 50`;
+        ORDER BY p."assetId", p."postedAt", p.id) selected
+        ORDER BY ${person.personalChannel ? Prisma.sql`selected."postedAt", selected.id` : Prisma.sql`selected."assetId"`} LIMIT 50`;
       for (const post of posts) {
         if (signal?.aborted) return;
         await enqueueTopicDelivery({ scope, destination: { chatId: event.chatId, messageThreadId: person.messageThreadId }, chatPostId: post.id, assetId: post.assetId });
