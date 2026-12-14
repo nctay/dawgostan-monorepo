@@ -8,6 +8,7 @@ vi.mock("./env.js", () => ({ wtvChannels: fixtures.channels, twitchChannels: [],
 vi.mock("./prisma.js", () => ({ prisma: {
   $disconnect: fixtures.disconnect, $queryRaw: async () => [],
   archiveEvent: { findMany: async () => [] },
+  twitchCollectionSetting: { findMany: async () => [] },
   streamer: { upsert: async () => ({ id: "streamer" }) },
   streamSession: { findFirst: async () => null, create: async () => ({ id: "session" }), updateMany: async () => ({ count: 0 }) },
   chatPost: { findMany: async () => [] },

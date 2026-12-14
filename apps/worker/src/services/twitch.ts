@@ -50,6 +50,7 @@ type EventSubMessage = {
   metadata: { message_type: string; subscription_type?: string; message_timestamp?: string };
   payload: {
     session?: { id: string };
+    subscription?: { id: string };
     event?: EventSubEvent;
   };
 };
@@ -72,9 +73,13 @@ let chatClient: InstanceType<typeof tmi.Client> | null = null;
 let chatConnecting = false;
 let nextChatMembershipCheckAt = 0;
 let nextProfileSyncAt = 0;
+const polledLogins = new Set<string>();
 const profileSyncIntervalMs = 60 * 60 * 1000;
 const twitchRequestTimeoutMs = 15_000;
 let eventSubSocket: WebSocket | null = null;
+let eventSubSession: { id: string; subscriptions: Map<string, { id: string; login: string }> } | undefined;
+let eventSubSync: Promise<void> | undefined;
+let nextEventSubSyncAt = 0;
 const twitchEvents = new Set<Promise<void>>();
 const twitchShutdown = new AbortController();
 let lastChatMessageCleanupAt = 0;
@@ -109,7 +114,11 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
     }
   }
   const params = new URLSearchParams();
-  for (const login of channelLogins()) params.append("user_login", login);
+  const requested = channelLogins();
+  for (const login of requested) {
+    const accountId = configuredTwitchAccounts.get(login);
+    params.append(accountId ? "user_id" : "user_login", accountId ?? login);
+  }
   const response = await fetch(`https://api.twitch.tv/helix/streams?${params}`, {
     signal: twitchDeadline(signal),
     headers: { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}` },
@@ -120,10 +129,11 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
   console.log(`[twitch] poll channels=${channelLogins().join(",")} live=${[...liveLogins].join(",") || "none"}`);
 
   for (const stream of body.data) {
-    await upsertLiveStreamer(stream);
+    if (acceptsTwitchSource(stream.user_login.toLowerCase(), stream.user_id)) await upsertLiveStreamer(stream);
   }
 
-  for (const login of channelLogins()) {
+  for (const login of requested) {
+    if (!channelLogins().includes(login)) continue;
     if (!liveLogins.has(login)) {
       const streamerUpdate = await prisma.streamer.updateMany({
         where: { platform: "twitch", login },
@@ -133,11 +143,14 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
       console.log(`[twitch] offline login=${login} streamers=${streamerUpdate.count} sessions=${sessionUpdate.count}`);
     }
   }
+  for (const login of requested) if (channelLogins().includes(login)) polledLogins.add(login);
 
 }
 
-export function ensureEventSubConnected(signal?: AbortSignal): void {
-  if (twitchShutdown.signal.aborted || eventSubSocket || !eventSubEnabled() || !env.TWITCH_CLIENT_ID || !env.TWITCH_CLIENT_SECRET || channelLogins().length === 0) return;
+export function ensureEventSubConnected(signal?: AbortSignal): void | Promise<void> {
+  if (twitchShutdown.signal.aborted || !eventSubEnabled() || !env.TWITCH_CLIENT_ID || !env.TWITCH_CLIENT_SECRET) return;
+  if (eventSubSocket) return syncEventSub(signal);
+  if (!channelLogins().length) return;
 
   console.log("[eventsub] connecting websocket");
   eventSubSocket = new WebSocket("wss://eventsub.wss.twitch.tv/ws");
@@ -155,6 +168,7 @@ export function ensureEventSubConnected(signal?: AbortSignal): void {
   eventSubSocket.on("close", () => {
     console.log("[eventsub] websocket closed");
     eventSubSocket = null;
+    eventSubSession = undefined;
   });
   eventSubSocket.on("error", (error) => {
     if (twitchShutdown.signal.aborted) return;
@@ -188,7 +202,7 @@ async function maintainChatConnection(): Promise<void> {
   if (chatClient) {
     if (Date.now() < nextChatMembershipCheckAt) return;
     nextChatMembershipCheckAt = Date.now() + chatMembershipCheckIntervalMs;
-    await rejoinMissingChatChannel(chatClient, channels);
+    await reconcileChatChannels(chatClient, channels);
     return;
   }
   if (chatConnecting || channels.length === 0) return;
@@ -224,12 +238,25 @@ async function maintainChatConnection(): Promise<void> {
   }
 }
 
-async function rejoinMissingChatChannel(client: InstanceType<typeof tmi.Client>, channels: string[]): Promise<void> {
-  const joined = new Set(client.getChannels().map((channel) => channel.replace(/^#/, "").toLowerCase()));
+function joinedChatChannels(client: InstanceType<typeof tmi.Client>): Set<string> {
+  return new Set(client.getChannels().map((channel) => channel.replace(/^#/, "").toLowerCase()));
+}
+
+async function reconcileChatChannels(client: InstanceType<typeof tmi.Client>, channels: string[]): Promise<void> {
+  const joined = joinedChatChannels(client);
+  const extra = [...joined].find(channel => !channels.includes(channel));
+  if (extra) {
+    try {
+      await client.part(extra);
+    } catch (error) {
+      logServiceAlert({ code: "twitch_chat_part_failed", title: "Не удалось покинуть Twitch-чат",
+        component: "twitch-chat", context: `channel=${extra}`, error });
+    }
+  }
   const missingChannels = channels.filter((channel) => !joined.has(channel));
   console.log(JSON.stringify({ component: "twitch-chat", event: "membership", configured: channels.length,
     joined: channels.length - missingChannels.length, missing: missingChannels }));
-  const missing = missingChannels[0];
+  const missing = missingChannels.find(channel => channelLogins().includes(channel));
   if (!missing) return;
 
   try {
@@ -289,6 +316,7 @@ function attachChatHandlers(client: InstanceType<typeof tmi.Client>): void {
   });
   async function onMessage(channel: string, tags: Record<string, string | undefined>, message: string, self: boolean) {
     const login = channel.replace(/^#/, "").toLowerCase();
+    if (!acceptsTwitchSource(login, tags["room-id"])) return;
     const authorName = tags["display-name"] ?? tags.username ?? "unknown";
     const urls = extractUrls(message);
     const mediaUrls = urls.filter(isSupportedMediaCandidateUrl);
@@ -375,13 +403,23 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
 
   if (message.metadata.message_type === "session_welcome" && message.payload.session?.id) {
     console.log("[eventsub] session welcome");
-    await subscribeEventSub(message.payload.session.id, signal);
+    eventSubSession = { id: message.payload.session.id, subscriptions: new Map() };
+    nextEventSubSyncAt = 0;
+    await syncEventSub(signal);
     return;
   }
 
+  if (message.metadata.message_type === "revocation") {
+    const revokedId = message.payload.subscription?.id;
+    for (const [account, subscription] of eventSubSession?.subscriptions ?? []) {
+      if (subscription.id === revokedId) eventSubSession?.subscriptions.delete(account);
+    }
+    return;
+  }
   if (message.metadata.message_type !== "notification" || !message.payload.event) return;
   const event = message.payload.event;
   const login = event.broadcaster_user_login.toLowerCase();
+  if (configuredTwitchChannels && !acceptsTwitchSource(login, event.broadcaster_user_id)) return;
 
   if (message.metadata.subscription_type === "stream.online") {
     console.log(`[eventsub] stream.online ${login}`);
@@ -436,40 +474,57 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
   }
 }
 
-async function subscribeEventSub(sessionId: string, signal?: AbortSignal): Promise<void> {
-  const token = env.TWITCH_EVENTSUB_USER_TOKEN || (await getAppToken(signal));
-  const streamers = await prisma.streamer.findMany({ where: { platform: "twitch", enabled: true, login: { in: channelLogins() } } });
-  const specs = streamers.flatMap((streamer) => eventSubSubscriptionSpecs(streamer.twitchUserId));
-  const results = await Promise.all(
-    specs.map(async (spec) => {
-      const response = await fetch("https://api.twitch.tv/helix/eventsub/subscriptions", {
-        signal: twitchDeadline(signal),
-        method: "POST",
-        headers: {
-          "Client-ID": env.TWITCH_CLIENT_ID ?? "",
-          Authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          ...spec,
-          transport: { method: "websocket", session_id: sessionId },
-        }),
-      });
-      return { response, spec, body: response.ok ? "" : await response.text() };
-    }),
-  );
-  const failed = results.filter((result) => !result.response.ok);
-  for (const result of failed) {
-    logServiceAlert({
-      code: "twitch_eventsub_subscribe_failed",
-      title: "Не удалось подписаться на Twitch EventSub",
-      component: "twitch-eventsub",
-      context: `type=${result.spec.type}`,
-      error: new Error(`Twitch EventSub subscribe failed with ${result.response.status}`),
-      details: { status: result.response.status, body: result.body.slice(0, 500) },
+function syncEventSub(signal?: AbortSignal): Promise<void> | undefined {
+  if (eventSubSync) return eventSubSync;
+  const session = eventSubSession;
+  if (!session || Date.now() < nextEventSubSyncAt) return;
+  nextEventSubSyncAt = Date.now() + 30_000;
+  eventSubSync = reconcileEventSub(session, signal).finally(() => { eventSubSync = undefined; });
+  return eventSubSync;
+}
+
+async function reconcileEventSub(session: NonNullable<typeof eventSubSession>, signal?: AbortSignal): Promise<void> {
+  const token = env.TWITCH_EVENTSUB_USER_TOKEN;
+  if (!token) return;
+  const streamers = await prisma.streamer.findMany({
+    where: { platform: "twitch", enabled: true, login: { in: channelLogins() } },
+    select: { twitchUserId: true, login: true },
+  });
+  const desired = new Map(streamers.map(streamer => [streamer.twitchUserId, streamer.login]));
+  const endpoint = "https://api.twitch.tv/helix/eventsub/subscriptions";
+  const headers = { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const removals = [...session.subscriptions].filter(([id]) => !desired.has(id));
+  const additions = [...desired].filter(([id]) => !session.subscriptions.has(id));
+
+  const removed = await Promise.allSettled(removals.map(async ([id, subscription]) => {
+    const response = await fetch(`${endpoint}?id=${encodeURIComponent(subscription.id)}`, {
+      signal: twitchDeadline(signal), headers, method: "DELETE",
     });
-  }
-  console.log(`[eventsub] subscriptions requested=${results.length} failed=${failed.length}`);
+    if (!response.ok && response.status !== 404) throw new Error(`Twitch EventSub unsubscribe failed: ${response.status}`);
+    session.subscriptions.delete(id);
+  }));
+  const added = await Promise.allSettled(additions.map(async ([id, login]) => {
+    const spec = eventSubSubscriptionSpecs(id)[0];
+    if (!spec || eventSubSession !== session || !channelLogins().includes(login)) return;
+    const response = await fetch(endpoint, { signal: twitchDeadline(signal), headers, method: "POST",
+      body: JSON.stringify({ ...spec, transport: { method: "websocket", session_id: session.id } }),
+    });
+    if (!response.ok) throw new Error(`Twitch EventSub subscribe failed: ${response.status}`);
+    const data = (await response.json()) as { data?: Array<{ id?: string }> };
+    const subscriptionId = data.data?.[0]?.id;
+    if (!subscriptionId) throw new Error("Twitch EventSub response had no subscription ID");
+    session.subscriptions.set(id, { id: subscriptionId, login });
+  }));
+  const failed = [...removed, ...added].filter(result => result.status === "rejected");
+  if (failed.length) throw new AggregateError(failed.map(result => result.reason), "Twitch EventSub subscriptions failed");
+}
+
+export function twitchCollectionApplied(login: string, accountId: string, enabled: boolean): boolean {
+  if (chatConnecting) return false;
+  const joined = chatClient && !chatConnecting ? joinedChatChannels(chatClient).has(login) : false;
+  const subscribed = eventSubSession?.subscriptions.has(accountId) ?? false;
+  if (!enabled) return !channelLogins().includes(login) && !joined && !subscribed;
+  return joined && polledLogins.has(login) && (!eventSubEnabled() || subscribed);
 }
 
 export function eventSubSubscriptionSpecs(broadcasterUserId: string): Array<{ type: string; version: string; condition: Record<string, string> }> {
@@ -803,7 +858,10 @@ function parseEventSubTimestamp(value: string | undefined): Date {
 async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Promise<void> {
   const params = new URLSearchParams();
   const logins = channelLogins();
-  for (const login of logins) params.append("login", login);
+  for (const login of logins) {
+    const accountId = configuredTwitchAccounts.get(login);
+    params.append(accountId ? "id" : "login", accountId ?? login);
+  }
   const response = await fetch(`https://api.twitch.tv/helix/users?${params}`, {
     signal: twitchDeadline(signal),
     headers: { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}` },
@@ -830,8 +888,24 @@ async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Pro
 }
 
 let configuredTwitchChannels: string[] | undefined;
-export function setTwitchChannels(channels: string[]): void {
-  configuredTwitchChannels = [...new Set(channels)];
+let configuredTwitchAccounts = new Map<string, string>();
+function acceptsTwitchSource(login: string, accountId?: string): boolean {
+  const expected = configuredTwitchAccounts.get(login);
+  return channelLogins().includes(login) && (!expected || expected === accountId);
+}
+
+export function setTwitchChannels(channels: string[], accounts = new Map<string, string>()): void {
+  const next = [...new Set(channels)];
+  if (configuredTwitchChannels?.length === next.length && next.every(login => configuredTwitchChannels!.includes(login)) &&
+      accounts.size === configuredTwitchAccounts.size && [...accounts].every(([login, id]) => configuredTwitchAccounts.get(login) === id)) return;
+  for (const login of polledLogins) {
+    if (!next.includes(login) || accounts.get(login) !== configuredTwitchAccounts.get(login)) polledLogins.delete(login);
+  }
+  configuredTwitchChannels = next;
+  configuredTwitchAccounts = accounts;
+  nextChatMembershipCheckAt = 0;
+  nextProfileSyncAt = 0;
+  nextEventSubSyncAt = 0;
 }
 function channelLogins(): string[] {
   return configuredTwitchChannels ?? env.TWITCH_CHANNELS.split(",")

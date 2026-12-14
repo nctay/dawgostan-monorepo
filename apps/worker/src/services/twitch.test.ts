@@ -37,6 +37,7 @@ const chatClientMock = vi.hoisted(() => ({
   terminate: vi.fn(),
   getChannels: vi.fn(),
   join: vi.fn(),
+  part: vi.fn(),
   on: vi.fn(),
 }));
 const eventSubMock = vi.hoisted(() => ({ on: vi.fn(), terminate: vi.fn() }));
@@ -93,6 +94,7 @@ vi.mock("tmi.js", () => ({
       ws = { terminate: chatClientMock.terminate };
       getChannels = chatClientMock.getChannels;
       join = chatClientMock.join;
+      part = chatClientMock.part;
       on = chatClientMock.on;
     },
   },
@@ -245,6 +247,49 @@ describe("twitch chat membership", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     await ensureChatConnected();
     expect(chatClientMock.join).toHaveBeenCalledWith("ahmad153");
+  });
+
+  it("applies a new list on the same connection and ignores messages from the removed chat", async () => {
+    const { ensureChatConnected, setTwitchChannels } = await import("./twitch.js");
+    setTwitchChannels(["streamer", "ahmad153"]);
+    await ensureChatConnected();
+    chatClientMock.getChannels.mockReturnValue(["#streamer", "#ahmad153"]);
+    chatClientMock.part.mockResolvedValue(["#ahmad153"]);
+    const [, message] = chatClientMock.on.mock.calls.find(([event]) => event === "message")!;
+
+    setTwitchChannels(["streamer", "new_streamer"]);
+    await ensureChatConnected();
+    expect(chatClientMock.part).toHaveBeenCalledWith("ahmad153");
+    expect(chatClientMock.join).toHaveBeenCalledWith("new_streamer");
+    expect(chatClientMock.connect).toHaveBeenCalledOnce();
+    await message("#ahmad153", { id: "removed" }, "https://example.com/image.png", false);
+    expect(prismaMock.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("adds and removes EventSub subscriptions without recreating the neighbour's subscription", async () => {
+    const { ensureEventSubConnected, handleEventSubMessage, setTwitchChannels } = await import("./twitch.js");
+    const accounts = [{ login: "streamer", twitchUserId: "1" }, { login: "ahmad153", twitchUserId: "2" }, { login: "new_streamer", twitchUserId: "3" }];
+    prismaMock.streamer.findMany.mockImplementation(async ({ where }) => accounts.filter(account => where.login.in.includes(account.login)));
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      if (init.method === "DELETE") {
+        requests.push(`delete:${new URL(input).searchParams.get("id")}`);
+        return new Response(null, { status: 204 });
+      }
+      const account = JSON.parse(String(init.body)).condition.broadcaster_user_id;
+      requests.push(`add:${account}`);
+      return Response.json({ data: [{ id: `sub-${account}` }] }, { status: 202 });
+    });
+    try {
+      setTwitchChannels(["streamer", "ahmad153"]);
+      ensureEventSubConnected();
+      await handleEventSubMessage(JSON.stringify({ metadata: { message_type: "session_welcome" }, payload: { session: { id: "session" } } }));
+      setTwitchChannels(["streamer", "new_streamer"]);
+      await ensureEventSubConnected();
+      await ensureEventSubConnected();
+      expect(requests).toEqual(["add:1", "add:2", "delete:sub-2", "add:3"]);
+      expect(eventSubMock.on.mock.calls.filter(([event]) => event === "close")).toHaveLength(1);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it.each(["native", "ws"])("stops an unanswered IRC handshake with the %s socket and excludes reconnects", async transport => {

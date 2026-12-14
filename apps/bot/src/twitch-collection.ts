@@ -1,0 +1,174 @@
+import { randomUUID } from "node:crypto";
+import { InlineKeyboard, type Bot, type Context } from "grammy";
+import { z } from "zod";
+import { env } from "./env.js";
+import { prisma } from "./prisma.js";
+
+const pageSize = 10;
+const confirmationMs = 5 * 60_000;
+const loginPattern = /^[a-z0-9_]{1,25}$/;
+const profileSchema = z.object({ id: z.string().regex(/^\d+$/), login: z.string().regex(loginPattern), display_name: z.string() });
+type Profile = z.infer<typeof profileSchema>;
+type Confirmation = { token: string; profile: Profile; enabled: boolean; revision: number; expiresAt: number };
+const eventRoster = z.array(z.object({ accounts: z.array(z.object({
+  platform: z.string(), login: z.string(), externalId: z.string(),
+  validFrom: z.string().optional(), validUntil: z.string().optional(),
+})) }));
+
+const statusText = { pending: "ожидает применения", applied: "применено", error: "не применено, worker повторит попытку" };
+
+function twitchLogin(input: string): string | undefined {
+  try {
+    const url = new URL(input);
+    if (!["https:", "http:"].includes(url.protocol) || !["twitch.tv", "www.twitch.tv", "m.twitch.tv"].includes(url.hostname) ||
+        url.username || url.password || url.port) return;
+    return url.pathname.toLowerCase().match(/^\/([a-z0-9_]{1,25})\/?$/)?.[1];
+  } catch {
+    return;
+  }
+}
+
+async function resolveProfile(login: string): Promise<Profile | undefined> {
+  const { TWITCH_CLIENT_ID: client, TWITCH_CLIENT_SECRET: secret } = env;
+  if (!client || !secret) throw new Error("Twitch credentials unavailable");
+  const signal = AbortSignal.timeout(10_000);
+  const credentials = await fetch("https://id.twitch.tv/oauth2/token", { method: "POST",
+    body: new URLSearchParams({ client_id: client, client_secret: secret, grant_type: "client_credentials" }), signal });
+  if (!credentials.ok) throw new Error("Twitch token request failed");
+  const { access_token } = z.object({ access_token: z.string().min(1) }).parse(await credentials.json());
+  const response = await fetch(`https://api.twitch.tv/helix/users?${new URLSearchParams({ login })}`, {
+    headers: { "Client-ID": client, Authorization: `Bearer ${access_token}` }, signal,
+  });
+  if (!response.ok) throw new Error("Twitch account lookup failed");
+  return z.object({ data: z.array(profileSchema) }).parse(await response.json()).data.find(account => account.login === login);
+}
+
+function baselineLogins(): string[] {
+  return (env.TWITCH_CHANNELS ?? "").split(",").map(login => login.trim().toLowerCase().replace(/^#+/, "")).filter(Boolean);
+}
+
+async function activeArchiveChannels() {
+  const now = new Date();
+  const events = await prisma.archiveEvent.findMany({
+    where: { startsAt: { lte: now }, supersededAt: null, OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
+    select: { name: true, roster: true },
+  });
+  return events.flatMap(event => eventRoster.parse(event.roster).flatMap(person => person.accounts
+    .filter(account => account.platform === "twitch" && (!account.validFrom || new Date(account.validFrom) <= now) &&
+      (!account.validUntil || new Date(account.validUntil) > now))
+    .map(account => ({ ...account, name: event.name }))));
+}
+
+async function showCollection(ctx: Context, offset = 0): Promise<void> {
+  const inherited = new Set([...baselineLogins(), ...(await activeArchiveChannels()).map(account => account.login)]);
+  const streamers = await prisma.streamer.findMany({
+    where: { platform: "twitch", OR: [{ login: { in: [...inherited] } }, { twitchCollection: { isNot: null } }] },
+    select: { login: true, twitchCollection: { select: { enabled: true, status: true } } },
+  });
+  const settings = new Map(streamers.map(streamer => [streamer.login, streamer.twitchCollection]));
+  const logins = [...new Set([...inherited, ...settings.keys()])].sort();
+  const page = logins.slice(offset, offset + pageSize);
+  const keyboard = new InlineKeyboard();
+  const lines = page.map(login => {
+    const setting = settings.get(login);
+    const enabled = setting?.enabled ?? inherited.has(login);
+    keyboard.text(`${enabled ? "Остановить" : "Включить"} ${login}`, `collect:edit:${enabled ? "off" : "on"}:${login}`).row();
+    return `${login} · ${enabled ? "включён" : "выключен"}${setting ? ` · ${statusText[setting.status]}` : ""}`;
+  });
+  if (offset > 0) keyboard.text("← Назад", `collect:list:${offset - pageSize}`);
+  if (offset + pageSize < logins.length) keyboard.text("Дальше →", `collect:list:${offset + pageSize}`);
+  keyboard.row().text("Обновить", `collect:list:${offset}`);
+  await ctx.reply(["Сбор Twitch", ...lines, "", "Добавить аккаунт: /collect https://www.twitch.tv/имя"].join("\n"),
+    { reply_markup: keyboard, link_preview_options: { is_disabled: true } });
+}
+
+async function saveSetting(confirmation: Confirmation, adminId: number) {
+  const { profile, enabled, revision } = confirmation;
+  return prisma.$transaction(async tx => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`twitch-collection:${profile.id}`}))`;
+    const key = { platform: "twitch" as const, twitchUserId: profile.id };
+    const existing = await tx.streamer.findUnique({ where: { platform_twitchUserId: key }, include: { twitchCollection: true } });
+    if (existing?.twitchCollection?.enabled === enabled) return existing.twitchCollection.status;
+    if ((existing?.twitchCollection?.revision ?? 0) !== revision) return "stale";
+    const streamer = existing ?? await tx.streamer.create({ data: { ...key, login: profile.login, displayName: profile.display_name } });
+    // The verified ID owns the setting even if the display name changes.
+    if (existing && existing.login !== profile.login) {
+      await tx.streamer.update({ where: { id: streamer.id }, data: { login: profile.login, displayName: profile.display_name } });
+    }
+    await tx.twitchCollectionSetting.upsert({
+      where: { streamerId: streamer.id },
+      create: { streamerId: streamer.id, enabled },
+      update: { enabled, revision: { increment: 1 }, status: "pending", requestedAt: new Date() },
+    });
+    await tx.adminAuditLog.create({ data: {
+      adminUsername: String(adminId), action: enabled ? "twitch_collection_enable" : "twitch_collection_disable",
+      entityType: "streamer", entityId: streamer.id, metadata: { adminTelegramId: adminId, twitchUserId: profile.id, login: profile.login },
+    } });
+    return "pending";
+  });
+}
+
+export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context) => Promise<void>): void {
+  // One short-lived confirmation per permitted admin. Restarting clears unfinished confirmations.
+  const confirmations = new Map<number, Confirmation>();
+  async function preview(ctx: Context, login: string, enabled: boolean) {
+    const adminId = ctx.from!.id;
+    let profile: Profile | undefined;
+    try {
+      profile = await resolveProfile(login);
+    } catch {
+      await ctx.reply("Не удалось проверить аккаунт в Twitch. Попробуй ещё раз.");
+      return;
+    }
+    if (!profile) {
+      await ctx.reply("Twitch-канал не найден.");
+      return;
+    }
+    const streamer = await prisma.streamer.findUnique({
+      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: profile.id } },
+      select: { twitchCollection: { select: { revision: true } } },
+    });
+    const token = randomUUID();
+    confirmations.set(adminId, { token, profile, enabled, revision: streamer?.twitchCollection?.revision ?? 0,
+      expiresAt: Date.now() + confirmationMs });
+    const destinations = enabled ? [] : [...new Set([
+      ...(env.TELEGRAM_PUBLIC_CHANNEL_ID && baselineLogins().includes(profile.login) ? ["Dawgostan"] : []),
+      ...(await activeArchiveChannels()).filter(account => account.externalId === profile.id).map(account => account.name),
+    ])];
+    await ctx.reply(`${enabled ? "Включить" : "Остановить"} сбор Twitch-аккаунта ${profile.login}?` +
+      (destinations.length ? `\nНовые медиа перестанут поступать в: ${destinations.join(", ")}.` : ""), {
+      reply_markup: new InlineKeyboard().text("Подтвердить", `collect:confirm:${token}`).text("Отмена", "collect:list:0"),
+    });
+  }
+
+  bot.command("collect", async ctx => {
+    const input = ctx.match.trim();
+    if (!input) return showCollection(ctx);
+    const login = twitchLogin(input);
+    if (!login) { await ctx.reply("Пришли ссылку на Twitch-канал. Например: /collect https://www.twitch.tv/имя"); return; }
+    await preview(ctx, login, true);
+  });
+  bot.callbackQuery(/^collect:list:(\d{1,5})$/, async ctx => {
+    await answerCallback(ctx);
+    confirmations.delete(ctx.from.id);
+    await showCollection(ctx, Number(ctx.match[1]));
+  });
+  bot.callbackQuery(/^collect:edit:(on|off):([a-z0-9_]{1,25})$/, async ctx => {
+    await answerCallback(ctx);
+    await preview(ctx, ctx.match[2]!, ctx.match[1] === "on");
+  });
+  bot.callbackQuery(/^collect:confirm:([a-f0-9-]{36})$/, async ctx => {
+    await answerCallback(ctx);
+    const confirmation = confirmations.get(ctx.from.id);
+    if (!confirmation || confirmation.token !== ctx.match[1] || confirmation.expiresAt <= Date.now()) {
+      await ctx.reply("Подтверждение устарело. Открой /collect и повтори действие.");
+      return;
+    }
+    confirmations.delete(ctx.from.id);
+    const status = await saveSetting(confirmation, ctx.from.id);
+    await ctx.reply(status === "stale" ? "Настройка уже изменилась. Открой /collect и повтори действие."
+      : `${confirmation.profile.login} · сбор ${confirmation.enabled ? "включён" : "выключен"} · ${statusText[status]}`, {
+      reply_markup: new InlineKeyboard().text("Статус сбора", "collect:list:0"),
+    });
+  });
+}

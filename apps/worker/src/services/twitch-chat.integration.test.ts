@@ -101,6 +101,26 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     expect(await db.chatPost.count({ where: { streamSessionId: sessionId } })).toBe(0);
   });
 
+  it("accepts live media once collection is enabled, then stops accepting it without discarding queued work", async () => {
+    const { refreshTwitchCollection } = await import("./twitch-collection.js");
+    const { setTwitchChannels } = await import("./twitch.js");
+    const send = (id: string) => receive(`#${login}`, { id, "room-id": login }, `${urlPrefix}${id}.png`, false);
+    await db.twitchCollectionSetting.create({ data: { streamerId, enabled: true } });
+    try {
+      await refreshTwitchCollection([], true);
+      await send("collected");
+      await db.twitchCollectionSetting.update({ where: { streamerId }, data: { enabled: false, revision: 2 } });
+      await refreshTwitchCollection([login], true);
+      await send("stopped");
+      const posts = await db.chatPost.findMany({ where: { streamSessionId: sessionId }, include: { downloadJobs: true } });
+      expect(posts.map(post => post.rawTwitchMessageId)).toEqual(["collected"]);
+      expect(posts[0]?.downloadJobs).toHaveLength(1);
+    } finally {
+      await db.twitchCollectionSetting.deleteMany({ where: { streamerId } });
+      setTwitchChannels([login]);
+    }
+  });
+
   it("expires previously offline w.tv sessions during an outage and after configuration removal", async () => {
     await useWtvAccount();
     vi.useFakeTimers({ toFake: ["Date"] });

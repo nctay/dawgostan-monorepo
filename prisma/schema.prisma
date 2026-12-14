@@ -143,10 +143,28 @@ model Streamer {
   sessions        StreamSession[]
   chatMessages    TwitchChatMessage[]
   deletedMessages DeletedChatMessage[]
+  twitchCollection TwitchCollectionSetting?
 
   @@unique([platform, twitchUserId])
   @@unique([platform, login])
   @@map("streamers")
+}
+
+enum TwitchCollectionStatus {
+  pending
+  applied
+  error
+}
+
+model TwitchCollectionSetting {
+  streamerId  String                 @id
+  enabled     Boolean
+  revision    Int                    @default(1)
+  status      TwitchCollectionStatus @default(pending)
+  requestedAt DateTime               @default(now())
+  streamer    Streamer               @relation(fields: [streamerId], references: [id], onDelete: Cascade)
+
+  @@map("twitch_collection_settings")
 }
 
 model StreamSession {
