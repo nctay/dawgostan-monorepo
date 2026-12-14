@@ -137,6 +137,8 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     try {
       await pollTwitchStreams();
       expect(await db.streamer.findUnique({ where: { id: streamerId } })).toMatchObject({ login, lastStatus: "online" });
+      await receive(`#${alias}`, { id: "verified-alias", "room-id": login }, `${urlPrefix}verified-alias.png`, false);
+      expect(await db.chatPost.findFirst({ where: { rawTwitchMessageId: "verified-alias" } })).toMatchObject({ streamSessionId: sessionId });
     } finally {
       privateStreamerLogins.delete(login);
       setTwitchChannels([login]);

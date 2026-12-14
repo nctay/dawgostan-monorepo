@@ -141,7 +141,7 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
       streamer: { create: { login: "event_guest", displayName: "Event guest", twitchUserId: "789" } },
       startedAt: new Date(),
     } });
-    await refreshTwitchCollection([baseline], false, [{ login: "event_guest", externalId: "789" }]);
+    await refreshTwitchCollection([baseline], false, [{ login: "event_alias", externalId: "789" }]);
     await refreshTwitchCollection([baseline]);
     expect(await prisma.streamSession.findUnique({ where: { id: eventSession.id } })).toMatchObject({ endedAt: expect.any(Date) });
     expect(await prisma.streamSession.findFirst({ where: { streamer: { login: baseline } } })).toMatchObject({ endedAt: null });

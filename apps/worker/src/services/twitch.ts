@@ -41,6 +41,7 @@ type ChatMessageInput = {
 type ChatMessageContext = {
   streamerId: string;
   streamerExternalId: string;
+  streamerLogin?: string;
   streamSessionId: string | null;
   startedAt: Date | null;
   youtubeDisabledUntil: Date | null;
@@ -711,16 +712,18 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
 
 function chatMessageContextSql(input: ChatMessageInput) {
   const cutoff = new Date(input.postedAt.getTime() - offlineGraceMs);
+  const verifiedRoom = input.platform === "twitch" && input.streamerExternalId &&
+    configuredTwitchAccounts.get(input.streamerLogin) === input.streamerExternalId;
   return Prisma.sql`
-    SELECT streamer.id AS "streamerId", streamer."twitchUserId" AS "streamerExternalId", streamer."youtubeDisabledUntil",
+    SELECT streamer.id AS "streamerId", streamer."twitchUserId" AS "streamerExternalId", streamer.login AS "streamerLogin", streamer."youtubeDisabledUntil",
            session.id AS "streamSessionId", session."startedAt"
     FROM streamers AS streamer
     LEFT JOIN stream_sessions AS session
       ON session."streamerId" = streamer.id AND session.status = 'live'
       AND session."startedAt" <= (${input.postedAt}::timestamptz AT TIME ZONE 'UTC')
       AND (session."endedAt" IS NULL OR session."endedAt" > (${cutoff}::timestamptz AT TIME ZONE 'UTC'))
-    WHERE streamer.login = ${input.streamerLogin}
-      AND streamer.platform = ${input.platform ?? (input.twitchMessageId?.startsWith("wtv:") ? "wtv" : "twitch")}::"StreamPlatform"
+    WHERE streamer.platform = ${input.platform ?? (input.twitchMessageId?.startsWith("wtv:") ? "wtv" : "twitch")}::"StreamPlatform"
+      ${verifiedRoom ? Prisma.empty : Prisma.sql`AND streamer.login = ${input.streamerLogin}`}
       AND (${input.streamerExternalId ?? null}::text IS NULL OR streamer."twitchUserId" = ${input.streamerExternalId ?? null})
     ORDER BY session."startedAt" DESC
     LIMIT 1
@@ -862,7 +865,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       console.log(`[download] reused asset=${result.asset.id} chatPost=${result.postId}`);
       if (wtvMessageId || input.platform === "kick") continue; // The post transaction queued its public copy.
       await publishStoredTelegramMedia(result.asset, {
-        streamerLogin: input.streamerLogin,
+        streamerLogin: context.streamerLogin ?? input.streamerLogin,
         sourcePlatform: input.platform,
         streamStartedAt: context.startedAt,
         authorName: input.authorName,

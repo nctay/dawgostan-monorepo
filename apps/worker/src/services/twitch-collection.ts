@@ -4,7 +4,9 @@ import { setTwitchChannels, twitchCollectionApplied, twitchLiveStatusWritePendin
 const applyTimeoutMs = 45_000;
 let closedForRoster: string | undefined;
 let previousChannels: string[] = [];
+let previousAccounts = new Map<string, string>();
 const retiredLogins = new Set<string>();
+const retiredIds = new Set<string>();
 
 export async function refreshTwitchCollection(baseline: string[], starting = false, eventAccounts: Array<{ login: string; externalId: string }> = []): Promise<string[]> {
   const settings = await prisma.twitchCollectionSetting.findMany({
@@ -29,24 +31,31 @@ export async function refreshTwitchCollection(baseline: string[], starting = fal
     }
   }
   const channels = [...selected];
-  for (const login of previousChannels) if (!selected.has(login)) retiredLogins.add(login);
+  for (const login of previousChannels) if (!selected.has(login) && !previousAccounts.has(login)) retiredLogins.add(login);
+  const activeIds = new Set(accounts.values());
+  for (const id of previousAccounts.values()) if (!activeIds.has(id)) retiredIds.add(id);
   for (const login of channels) retiredLogins.delete(login);
+  for (const id of activeIds) retiredIds.delete(id);
   previousChannels = channels;
+  previousAccounts = accounts;
   setTwitchChannels(channels, accounts, disabled);
 
-  const rosterKey = JSON.stringify([[...selected].sort(), [...accounts.values()].sort(), [...disabled].sort()]);
+  const disables = settings.filter(setting => !setting.enabled);
+  const rosterKey = JSON.stringify([[...selected].sort(), [...activeIds].sort(), disables.map(({ streamerId, revision }) => `${streamerId}:${revision}`).sort()]);
   const canCloseRetired = !twitchLiveStatusWritePending();
-  if (canCloseRetired && (starting || closedForRoster !== rosterKey || retiredLogins.size)) {
-    if (disabled.size || retiredLogins.size) {
+  if (canCloseRetired && (starting || closedForRoster !== rosterKey || retiredLogins.size || retiredIds.size)) {
+    if (disables.length || retiredLogins.size || retiredIds.size) {
       await prisma.streamSession.updateMany({
         where: { status: "live", endedAt: null, streamer: { platform: "twitch", OR: [
-          { twitchUserId: { in: [...disabled] } },
-          { login: { in: [...retiredLogins] }, twitchUserId: { notIn: [...accounts.values()] } },
+          ...disables.map(({ streamerId, revision }) => ({ id: streamerId, twitchCollection: { revision, enabled: false } })),
+          { login: { in: [...retiredLogins] }, twitchUserId: { notIn: [...activeIds] }, twitchCollection: { is: null } },
+          { twitchUserId: { in: [...retiredIds] }, login: { notIn: channels }, twitchCollection: { is: null } },
         ] } },
         data: { endedAt: new Date() },
       });
     }
     retiredLogins.clear();
+    retiredIds.clear();
     closedForRoster = rosterKey;
   }
 
