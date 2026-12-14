@@ -8,6 +8,7 @@ vi.mock("./env.js", () => ({ wtvChannels: fixtures.channels, twitchChannels: [],
 vi.mock("./prisma.js", () => ({ prisma: {
   $disconnect: fixtures.disconnect, $queryRaw: async () => [],
   archiveEvent: { findMany: async () => [] },
+  twitchCollectionSetting: { findMany: async () => [] },
   streamer: { upsert: async () => ({ id: "streamer" }) },
   streamSession: { findFirst: async () => null, create: async () => ({ id: "session" }), updateMany: async () => ({ count: 0 }) },
   chatPost: { findMany: async () => [] },
@@ -15,7 +16,7 @@ vi.mock("./prisma.js", () => ({ prisma: {
 } }));
 vi.mock("./services/twitch.js", () => ({
   pollTwitchStreams: fixtures.twitch, ensureChatConnected: async () => {}, ensureEventSubConnected: vi.fn(), cleanupExpiredChatMessages: async () => 0,
-  stopTwitchConnections: fixtures.stopTwitch, setTwitchChannels: fixtures.configureTwitch,
+  stopTwitchConnections: fixtures.stopTwitch, setTwitchChannels: fixtures.configureTwitch, twitchLiveStatusWritePending: () => false,
 }));
 vi.mock("./services/kick.js", () => ({ runKickCollector: fixtures.kick, processKickInbox: fixtures.inbox }));
 vi.mock("./services/event-routing.js", () => ({ processEventRouting: fixtures.routing }));

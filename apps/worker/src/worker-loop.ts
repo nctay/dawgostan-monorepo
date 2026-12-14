@@ -1,14 +1,15 @@
-import { cleanupExpiredChatMessages, ensureChatConnected, ensureEventSubConnected, pollTwitchStreams, stopTwitchConnections, setTwitchChannels } from "./services/twitch.js";
+import { cleanupExpiredChatMessages, ensureChatConnected, ensureEventSubConnected, pollTwitchStreams, stopTwitchConnections } from "./services/twitch.js";
 import { runKickCollector, processKickInbox } from "./services/kick.js";
 import { logServiceAlert } from "./alert-log.js";
-import { pollWtvStreams, configureWtvSources, processRetiredWtvMessages } from "./services/wtv.js";
+import { pollWtvStreams, configureWtvSources, processRetiredWtvMessages, updateTwitchSourcesForSessionCleanup } from "./services/wtv.js";
 import { processDownloadQueue, recoverInterruptedDownloadJobs, waitForDownloadQueue } from "./services/downloader.js";
 import { prisma } from "./prisma.js";
 import { runPolls } from "./polling.js";
 import { processPublicReposts } from "./services/public-reposts.js";
 import { processEventRouting } from "./services/event-routing.js";
 import { processTopicDeliveries } from "./services/topic-delivery.js";
-import { planCollectorSources, eventWtvWindows } from "./services/event-sources.js";
+import { planCollectorSources, eventWtvWindows, twitchEventAccounts } from "./services/event-sources.js";
+import { refreshTwitchCollection } from "./services/twitch-collection.js";
 import { twitchChannels, wtvChannels, kickChannels } from "./env.js";
 
 const tasks = [
@@ -27,15 +28,23 @@ const tasks = [
 export async function runWorker(signal: AbortSignal): Promise<void> {
   const events = await prisma.archiveEvent.findMany();
   const sources = planCollectorSources(events, { twitch: twitchChannels, wtv: wtvChannels, kick: kickChannels });
-  setTwitchChannels(sources.twitch);
-  configureWtvSources(sources, eventWtvWindows(events));
-  console.log(JSON.stringify({ component: "worker", event: "collector_sources", ...sources }));
+  const twitch = await refreshTwitchCollection(twitchChannels, true, twitchEventAccounts(events.filter(event => !event.supersededAt)));
+  configureWtvSources({ ...sources, twitch }, eventWtvWindows(events));
+  console.log(JSON.stringify({ component: "worker", event: "collector_sources", ...sources, twitch }));
   await recoverInterruptedDownloadJobs();
   let stopped = Promise.resolve();
   const stop = () => { stopped = stopTwitchConnections(); };
   if (signal.aborted) stop();
   else signal.addEventListener("abort", stop, { once: true });
-  await Promise.all([runPolls(tasks, tasks.length, signal), pollWtvStreams(signal),
+  const workerTasks = [...tasks, { run: async () => {
+    const now = new Date();
+    const activeEvents = await prisma.archiveEvent.findMany({
+      where: { startsAt: { lte: now }, supersededAt: null, OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
+      select: { startsAt: true, endsAt: true, roster: true },
+    });
+    updateTwitchSourcesForSessionCleanup(await refreshTwitchCollection(twitchChannels, false, twitchEventAccounts(activeEvents, now)));
+  }, code: "twitch_collection_apply_failed", title: "Не удалось применить настройки сбора Twitch", component: "twitch" }];
+  await Promise.all([runPolls(workerTasks, workerTasks.length, signal), pollWtvStreams(signal),
     runKickCollector(signal, { channels: sources.kick }).catch(error => {
       if (!signal.aborted) logServiceAlert({ code: "kick_collector_failed", title: "Сбор Kick остановился", component: "kick", error });
     }),

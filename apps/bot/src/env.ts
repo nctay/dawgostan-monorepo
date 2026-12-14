@@ -3,6 +3,10 @@ import { z } from "zod";
 export const env = z
   .object({
     DATABASE_URL: z.string().min(1),
+    TWITCH_CLIENT_ID: z.string().optional(),
+    TWITCH_CLIENT_SECRET: z.string().optional(),
+    TWITCH_CHANNELS: z.string().default(""),
+    TELEGRAM_PUBLIC_CHANNEL_ID: z.string().optional(),
     TELEGRAM_BOT_TOKEN: z.string().min(1),
     TELEGRAM_STORAGE_CHAT_ID: z.string().min(1),
     TELEGRAM_ALLOWED_USER_IDS: z.string().min(1),

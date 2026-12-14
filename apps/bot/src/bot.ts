@@ -8,6 +8,7 @@ import { allowedUserIds, env, privateStreamerLogins } from "./env.js";
 import { prisma } from "./prisma.js";
 import { canRetryTelegramSend, ChatRateLimiter, publicTelegramFetch, telegramCall, telegramSignal } from "./rate-limit.js";
 import { logBotAlert } from "./alert-log.js";
+import { registerTwitchCollection } from "./twitch-collection.js";
 import { createConverterBot } from "./converter.js";
 import { createPublicPolling } from "./public-polling.js";
 import { isTransientDatabaseError, retryInbox } from "./database-errors.js";
@@ -39,9 +40,12 @@ adminBot.command("start", async (ctx) => {
       .text("Картинки", "latest:image:0")
       .row()
       .text("Видео", "latest:video:0")
-      .text("Стримы", "streams:0"),
+      .text("Стримы", "streams:0").row()
+      .text("Сбор", "collect:list:0"),
   });
 });
+
+registerTwitchCollection(adminBot, answerCallbackQuerySafely);
 
 adminBot.command("live", async (ctx) => {
   const sessions = await prisma.streamSession.findMany({
@@ -275,6 +279,7 @@ try {
   const signal = telegramSignal(lifecycle.signal);
   await telegramCall("setMyCommands", () => adminBot.api.setMyCommands([
     { command: "start", description: "Меню" },
+    { command: "collect", description: "Управление сбором Twitch" },
     { command: "live", description: "Live-стримы" },
     { command: "streams", description: "Последние стримы" },
     { command: "latest", description: "Последние 10 медиа" },

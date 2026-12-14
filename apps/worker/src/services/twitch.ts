@@ -41,6 +41,7 @@ type ChatMessageInput = {
 type ChatMessageContext = {
   streamerId: string;
   streamerExternalId: string;
+  streamerLogin?: string;
   streamSessionId: string | null;
   startedAt: Date | null;
   youtubeDisabledUntil: Date | null;
@@ -50,6 +51,7 @@ type EventSubMessage = {
   metadata: { message_type: string; subscription_type?: string; message_timestamp?: string };
   payload: {
     session?: { id: string };
+    subscription?: { id: string };
     event?: EventSubEvent;
   };
 };
@@ -70,11 +72,17 @@ type EventSubEvent = {
 let appToken: { value: string; expiresAt: number } | null = null;
 let chatClient: InstanceType<typeof tmi.Client> | null = null;
 let chatConnecting = false;
+const joiningChatChannels = new Set<string>();
 let nextChatMembershipCheckAt = 0;
 let nextProfileSyncAt = 0;
+const polledLogins = new Set<string>();
+const liveStatusWrites = new Map<string, number>();
 const profileSyncIntervalMs = 60 * 60 * 1000;
 const twitchRequestTimeoutMs = 15_000;
 let eventSubSocket: WebSocket | null = null;
+let eventSubSession: { id: string; subscriptions: Map<string, string>; unconfirmed: Set<string> } | undefined;
+let eventSubSync: Promise<void> | undefined;
+let nextEventSubSyncAt = 0;
 const twitchEvents = new Set<Promise<void>>();
 const twitchShutdown = new AbortController();
 let lastChatMessageCleanupAt = 0;
@@ -108,36 +116,38 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
       logServiceAlert({ code: "twitch_profile_sync_failed", title: "Не удалось обновить профили Twitch", component: "twitch", error });
     }
   }
-  const params = new URLSearchParams();
-  for (const login of channelLogins()) params.append("user_login", login);
-  const response = await fetch(`https://api.twitch.tv/helix/streams?${params}`, {
-    signal: twitchDeadline(signal),
-    headers: { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) throw new Error(`Twitch streams failed: ${response.status} ${await response.text()}`);
-  const body = (await response.json()) as { data: TwitchStream[] };
-  const liveLogins = new Set(body.data.map((stream) => stream.user_login.toLowerCase()));
+  const requested = channelLogins();
+  const liveStreams = await queryTwitchAccounts<TwitchStream>("streams", requested, token, signal);
+  const liveLogins = new Set(liveStreams.map(stream => stream.user_login.toLowerCase()));
+  const liveIds = new Set(liveStreams.map(stream => stream.user_id));
   console.log(`[twitch] poll channels=${channelLogins().join(",")} live=${[...liveLogins].join(",") || "none"}`);
 
-  for (const stream of body.data) {
-    await upsertLiveStreamer(stream);
-  }
-
-  for (const login of channelLogins()) {
-    if (!liveLogins.has(login)) {
-      const streamerUpdate = await prisma.streamer.updateMany({
-        where: { platform: "twitch", login },
-        data: { lastStatus: "offline", lastCheckedAt: new Date() },
-      });
-      const sessionUpdate = await markStreamerOffline(login);
-      console.log(`[twitch] offline login=${login} streamers=${streamerUpdate.count} sessions=${sessionUpdate.count}`);
+  for (const stream of liveStreams) {
+    if (acceptsTwitchSource(stream.user_login.toLowerCase(), stream.user_id)) {
+      await writeLiveStatus(stream.user_id, () => upsertLiveStreamer(stream));
     }
   }
 
+  for (const login of requested) {
+    if (!channelLogins().includes(login)) continue;
+    const accountId = configuredTwitchAccounts.get(login);
+    if (!(accountId ? liveIds.has(accountId) : liveLogins.has(login))) {
+      const streamerUpdate = await prisma.streamer.updateMany({
+        where: { platform: "twitch", ...(accountId ? { twitchUserId: accountId } : { login }) },
+        data: { lastStatus: "offline", lastCheckedAt: new Date() },
+      });
+      const sessionUpdate = await markStreamerOffline(login, accountId);
+      console.log(`[twitch] offline login=${login} streamers=${streamerUpdate.count} sessions=${sessionUpdate.count}`);
+    }
+  }
+  for (const login of requested) if (channelLogins().includes(login)) polledLogins.add(login);
+
 }
 
-export function ensureEventSubConnected(signal?: AbortSignal): void {
-  if (twitchShutdown.signal.aborted || eventSubSocket || !eventSubEnabled() || !env.TWITCH_CLIENT_ID || !env.TWITCH_CLIENT_SECRET || channelLogins().length === 0) return;
+export function ensureEventSubConnected(signal?: AbortSignal): void | Promise<void> {
+  if (twitchShutdown.signal.aborted || !eventSubEnabled() || !env.TWITCH_CLIENT_ID || !env.TWITCH_CLIENT_SECRET) return;
+  if (eventSubSocket) return syncEventSub(signal);
+  if (!channelLogins().length) return;
 
   console.log("[eventsub] connecting websocket");
   eventSubSocket = new WebSocket("wss://eventsub.wss.twitch.tv/ws");
@@ -155,6 +165,7 @@ export function ensureEventSubConnected(signal?: AbortSignal): void {
   eventSubSocket.on("close", () => {
     console.log("[eventsub] websocket closed");
     eventSubSocket = null;
+    eventSubSession = undefined;
   });
   eventSubSocket.on("error", (error) => {
     if (twitchShutdown.signal.aborted) return;
@@ -188,7 +199,7 @@ async function maintainChatConnection(): Promise<void> {
   if (chatClient) {
     if (Date.now() < nextChatMembershipCheckAt) return;
     nextChatMembershipCheckAt = Date.now() + chatMembershipCheckIntervalMs;
-    await rejoinMissingChatChannel(chatClient, channels);
+    await reconcileChatChannels(chatClient, channels);
     return;
   }
   if (chatConnecting || channels.length === 0) return;
@@ -224,12 +235,25 @@ async function maintainChatConnection(): Promise<void> {
   }
 }
 
-async function rejoinMissingChatChannel(client: InstanceType<typeof tmi.Client>, channels: string[]): Promise<void> {
-  const joined = new Set(client.getChannels().map((channel) => channel.replace(/^#/, "").toLowerCase()));
+function joinedChatChannels(client: InstanceType<typeof tmi.Client>): Set<string> {
+  return new Set(client.getChannels().map((channel) => channel.replace(/^#/, "").toLowerCase()));
+}
+
+async function reconcileChatChannels(client: InstanceType<typeof tmi.Client>, channels: string[]): Promise<void> {
+  const joined = joinedChatChannels(client);
+  const extra = [...joined].find(channel => !channels.includes(channel));
+  if (extra) {
+    try {
+      await client.part(extra);
+    } catch (error) {
+      logServiceAlert({ code: "twitch_chat_part_failed", title: "Не удалось покинуть Twitch-чат",
+        component: "twitch-chat", context: `channel=${extra}`, error });
+    }
+  }
   const missingChannels = channels.filter((channel) => !joined.has(channel));
   console.log(JSON.stringify({ component: "twitch-chat", event: "membership", configured: channels.length,
     joined: channels.length - missingChannels.length, missing: missingChannels }));
-  const missing = missingChannels[0];
+  const missing = missingChannels.find(channel => channelLogins().includes(channel));
   if (!missing) return;
 
   try {
@@ -266,6 +290,17 @@ class WorkerChatClient extends tmi.Client {
     if (chatClient !== this || twitchShutdown.signal.aborted) return Promise.reject(new Error("IRC client retired"));
     return super.connect();
   }
+
+  override async join(channel: string): Promise<[string]> {
+    // tmi queues JOINs during connect. Recheck the roster when each queued JOIN runs.
+    const login = channel.replace(/^#/, "").toLowerCase();
+    if (chatClient !== this || twitchShutdown.signal.aborted || !channelLogins().includes(login) || joiningChatChannels.has(login)) {
+      return [`#${login}`];
+    }
+    joiningChatChannels.add(login);
+    try { return await super.join(channel); }
+    finally { joiningChatChannels.delete(login); }
+  }
 }
 
 function trackTwitchEvent(event: Promise<void>): Promise<void> {
@@ -289,6 +324,7 @@ function attachChatHandlers(client: InstanceType<typeof tmi.Client>): void {
   });
   async function onMessage(channel: string, tags: Record<string, string | undefined>, message: string, self: boolean) {
     const login = channel.replace(/^#/, "").toLowerCase();
+    if (!acceptsTwitchSource(login, tags["room-id"])) return;
     const authorName = tags["display-name"] ?? tags.username ?? "unknown";
     const urls = extractUrls(message);
     const mediaUrls = urls.filter(isSupportedMediaCandidateUrl);
@@ -375,54 +411,56 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
 
   if (message.metadata.message_type === "session_welcome" && message.payload.session?.id) {
     console.log("[eventsub] session welcome");
-    await subscribeEventSub(message.payload.session.id, signal);
+    eventSubSession = { id: message.payload.session.id, subscriptions: new Map(), unconfirmed: new Set() };
+    nextEventSubSyncAt = 0;
+    await syncEventSub(signal);
     return;
   }
 
+  if (message.metadata.message_type === "revocation") {
+    const revokedId = message.payload.subscription?.id;
+    for (const [account, subscription] of eventSubSession?.subscriptions ?? []) {
+      if (subscription === revokedId) eventSubSession?.subscriptions.delete(account);
+    }
+    return;
+  }
   if (message.metadata.message_type !== "notification" || !message.payload.event) return;
   const event = message.payload.event;
   const login = event.broadcaster_user_login.toLowerCase();
+  if (configuredTwitchChannels && !acceptsTwitchSource(login, event.broadcaster_user_id)) return;
 
   if (message.metadata.subscription_type === "stream.online") {
-    console.log(`[eventsub] stream.online ${login}`);
-    const streamer = await prisma.streamer.upsert({
-      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: event.broadcaster_user_id } },
-      create: {
-        twitchUserId: event.broadcaster_user_id,
-        login,
-        displayName: event.broadcaster_user_name,
-        lastStatus: "online",
-        lastCheckedAt: new Date(),
-      },
-      update: { login, lastStatus: "online", lastCheckedAt: new Date(), displayName: event.broadcaster_user_name },
-    });
-    const active = await prisma.streamSession.findFirst({ where: { streamerId: streamer.id, status: "live" } });
-    if (active && (!active.twitchStreamId || active.twitchStreamId === event.id || isWithinOfflineGrace(active.endedAt, event.started_at ? new Date(event.started_at) : new Date()))) {
-      await prisma.streamSession.update({
-        where: { id: active.id },
-        data: {
-          twitchStreamId: event.id ?? active.twitchStreamId,
-          title: event.title,
-          endedAt: null,
-        },
-      });
-    } else {
-      if (active) {
+    await writeLiveStatus(event.broadcaster_user_id, async () => {
+      console.log(`[eventsub] stream.online ${login}`);
+      const streamer = await upsertTwitchProfile(event.broadcaster_user_id, login, event.broadcaster_user_name, "online");
+      const active = await prisma.streamSession.findFirst({ where: { streamerId: streamer.id, status: "live" } });
+      if (active && (!active.twitchStreamId || active.twitchStreamId === event.id || isWithinOfflineGrace(active.endedAt, event.started_at ? new Date(event.started_at) : new Date()))) {
         await prisma.streamSession.update({
           where: { id: active.id },
-          data: { status: "ended", endedAt: event.started_at ? new Date(event.started_at) : new Date() },
+          data: {
+            twitchStreamId: event.id ?? active.twitchStreamId,
+            title: event.title,
+            endedAt: null,
+          },
+        });
+      } else {
+        if (active) {
+          await prisma.streamSession.update({
+            where: { id: active.id },
+            data: { status: "ended", endedAt: event.started_at ? new Date(event.started_at) : new Date() },
+          });
+        }
+        await prisma.streamSession.create({
+          data: {
+            streamerId: streamer.id,
+            twitchStreamId: event.id,
+            title: event.title,
+            startedAt: event.started_at ? new Date(event.started_at) : new Date(),
+            status: "live",
+          },
         });
       }
-      await prisma.streamSession.create({
-        data: {
-          streamerId: streamer.id,
-          twitchStreamId: event.id,
-          title: event.title,
-          startedAt: event.started_at ? new Date(event.started_at) : new Date(),
-          status: "live",
-        },
-      });
-    }
+    });
   }
 
   if (message.metadata.subscription_type === "stream.offline") {
@@ -436,40 +474,105 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
   }
 }
 
-async function subscribeEventSub(sessionId: string, signal?: AbortSignal): Promise<void> {
-  const token = env.TWITCH_EVENTSUB_USER_TOKEN || (await getAppToken(signal));
-  const streamers = await prisma.streamer.findMany({ where: { platform: "twitch", enabled: true, login: { in: channelLogins() } } });
-  const specs = streamers.flatMap((streamer) => eventSubSubscriptionSpecs(streamer.twitchUserId));
-  const results = await Promise.all(
-    specs.map(async (spec) => {
-      const response = await fetch("https://api.twitch.tv/helix/eventsub/subscriptions", {
-        signal: twitchDeadline(signal),
-        method: "POST",
-        headers: {
-          "Client-ID": env.TWITCH_CLIENT_ID ?? "",
-          Authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          ...spec,
-          transport: { method: "websocket", session_id: sessionId },
-        }),
-      });
-      return { response, spec, body: response.ok ? "" : await response.text() };
-    }),
-  );
-  const failed = results.filter((result) => !result.response.ok);
-  for (const result of failed) {
-    logServiceAlert({
-      code: "twitch_eventsub_subscribe_failed",
-      title: "Не удалось подписаться на Twitch EventSub",
-      component: "twitch-eventsub",
-      context: `type=${result.spec.type}`,
-      error: new Error(`Twitch EventSub subscribe failed with ${result.response.status}`),
-      details: { status: result.response.status, body: result.body.slice(0, 500) },
-    });
+function syncEventSub(signal?: AbortSignal): Promise<void> | undefined {
+  if (eventSubSync) return eventSubSync;
+  const session = eventSubSession;
+  if (!session || Date.now() < nextEventSubSyncAt) return;
+  nextEventSubSyncAt = Date.now() + 30_000;
+  eventSubSync = reconcileEventSub(session, signal).finally(() => { eventSubSync = undefined; });
+  return eventSubSync;
+}
+
+async function reconcileEventSub(session: NonNullable<typeof eventSubSession>, signal?: AbortSignal): Promise<void> {
+  const token = env.TWITCH_EVENTSUB_USER_TOKEN;
+  if (!token) return;
+  const streamers = await prisma.streamer.findMany({
+    where: { platform: "twitch", enabled: true, login: { in: channelLogins() },
+      twitchUserId: { notIn: [...disabledTwitchAccounts] } },
+    select: { twitchUserId: true, login: true },
+  });
+  const desired = new Map(streamers.map(streamer => [streamer.twitchUserId, streamer.login]));
+  const endpoint = "https://api.twitch.tv/helix/eventsub/subscriptions";
+  const headers = { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}`, "content-type": "application/json" };
+  if (session.unconfirmed.size) {
+    await recoverEventSubSubscriptions(session, endpoint, headers, signal);
   }
-  console.log(`[eventsub] subscriptions requested=${results.length} failed=${failed.length}`);
+  const removals = [...session.subscriptions].filter(([id]) => !desired.has(id));
+  const additions = [...desired].filter(([id]) => !session.subscriptions.has(id));
+
+  const removed = await Promise.allSettled(removals.map(async ([id, subscription]) => {
+    const response = await fetch(`${endpoint}?id=${encodeURIComponent(subscription)}`, {
+      signal: twitchDeadline(signal), headers, method: "DELETE",
+    });
+    if (!response.ok && response.status !== 404) throw new Error(`Twitch EventSub unsubscribe failed: ${response.status}`);
+    session.subscriptions.delete(id);
+  }));
+  const added = await Promise.allSettled(additions.map(async ([id, login]) => {
+    const spec = eventSubSubscriptionSpecs(id)[0];
+    if (!spec || eventSubSession !== session || !channelLogins().includes(login)) return;
+    session.unconfirmed.add(id);
+    const response = await fetch(endpoint, { signal: twitchDeadline(signal), headers, method: "POST",
+      body: JSON.stringify({ ...spec, transport: { method: "websocket", session_id: session.id } }),
+    });
+    if (!response.ok) {
+      if (response.status < 500 && response.status !== 409 && response.status !== 408) session.unconfirmed.delete(id);
+      throw new Error(`Twitch EventSub subscribe failed: ${response.status}`);
+    }
+    const data = (await response.json()) as { data?: Array<{ id?: string }> };
+    const subscriptionId = data.data?.[0]?.id;
+    if (!subscriptionId) throw new Error("Twitch EventSub response had no subscription ID");
+    session.subscriptions.set(id, subscriptionId);
+    session.unconfirmed.delete(id);
+  }));
+  const failed = [...removed, ...added].filter(result => result.status === "rejected");
+  if (failed.length) throw new AggregateError(failed.map(result => result.reason), "Twitch EventSub subscriptions failed");
+}
+
+async function recoverEventSubSubscriptions(
+  session: NonNullable<typeof eventSubSession>, endpoint: string, headers: HeadersInit, signal?: AbortSignal,
+): Promise<void> {
+  const params = new URLSearchParams({ status: "enabled" });
+  let cursor: string | undefined;
+  do {
+    if (cursor) params.set("after", cursor);
+    const response = await fetch(`${endpoint}?${params}`, { headers, signal: twitchDeadline(signal) });
+    if (!response.ok) throw new Error(`Twitch EventSub list failed: ${response.status}`);
+    const page = await response.json() as { data: Array<{
+      id: string; type: string; condition: { broadcaster_user_id?: string; user_id?: string };
+      transport: { method: string; session_id?: string };
+    }>; pagination?: { cursor?: string } };
+    for (const subscription of page.data) {
+      const accountId = subscription.condition.broadcaster_user_id;
+      if (accountId && session.unconfirmed.has(accountId) && subscription.type === "channel.chat.message_delete" &&
+          subscription.condition.user_id === env.TWITCH_EVENTSUB_USER_ID && subscription.transport.method === "websocket" &&
+          subscription.transport.session_id === session.id) session.subscriptions.set(accountId, subscription.id);
+    }
+    cursor = page.pagination?.cursor;
+  } while (cursor && eventSubSession === session);
+  session.unconfirmed.clear();
+}
+
+async function writeLiveStatus(accountId: string, write: () => Promise<void>): Promise<void> {
+  liveStatusWrites.set(accountId, (liveStatusWrites.get(accountId) ?? 0) + 1);
+  try { await write(); }
+  finally {
+    const remaining = liveStatusWrites.get(accountId)! - 1;
+    if (remaining) liveStatusWrites.set(accountId, remaining);
+    else liveStatusWrites.delete(accountId);
+  }
+}
+
+export function twitchLiveStatusWritePending(): boolean {
+  return liveStatusWrites.size > 0;
+}
+
+export function twitchCollectionApplied(login: string, accountId: string, enabled: boolean): boolean {
+  if (chatConnecting) return false;
+  const joined = chatClient ? joinedChatChannels(chatClient) : new Set<string>();
+  const subscribed = eventSubSession?.subscriptions.has(accountId) ?? false;
+  if (!enabled) return !channelLogins().includes(login) && !subscribed && !eventSubSession?.unconfirmed.has(accountId) &&
+    !liveStatusWrites.has(accountId) && ![...joined, ...joiningChatChannels].some(channel => !channelLogins().includes(channel));
+  return joined.has(login) && polledLogins.has(login) && (!eventSubEnabled() || subscribed);
 }
 
 export function eventSubSubscriptionSpecs(broadcasterUserId: string): Array<{ type: string; version: string; condition: Record<string, string> }> {
@@ -508,6 +611,7 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
     console.warn(`[eventsub] deleted message ignored unknown-streamer login=${login}`);
     return;
   }
+  if (privateStreamerLogins.has(streamer.login)) return;
 
   const session = await getActiveOrGraceSession(streamer.id, deletedAt);
   if (!session) {
@@ -610,16 +714,18 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
 
 function chatMessageContextSql(input: ChatMessageInput) {
   const cutoff = new Date(input.postedAt.getTime() - offlineGraceMs);
+  const verifiedRoom = input.platform === "twitch" && input.streamerExternalId &&
+    configuredTwitchAccounts.get(input.streamerLogin) === input.streamerExternalId;
   return Prisma.sql`
-    SELECT streamer.id AS "streamerId", streamer."twitchUserId" AS "streamerExternalId", streamer."youtubeDisabledUntil",
+    SELECT streamer.id AS "streamerId", streamer."twitchUserId" AS "streamerExternalId", streamer.login AS "streamerLogin", streamer."youtubeDisabledUntil",
            session.id AS "streamSessionId", session."startedAt"
     FROM streamers AS streamer
     LEFT JOIN stream_sessions AS session
       ON session."streamerId" = streamer.id AND session.status = 'live'
       AND session."startedAt" <= (${input.postedAt}::timestamptz AT TIME ZONE 'UTC')
       AND (session."endedAt" IS NULL OR session."endedAt" > (${cutoff}::timestamptz AT TIME ZONE 'UTC'))
-    WHERE streamer.login = ${input.streamerLogin}
-      AND streamer.platform = ${input.platform ?? (input.twitchMessageId?.startsWith("wtv:") ? "wtv" : "twitch")}::"StreamPlatform"
+    WHERE streamer.platform = ${input.platform ?? (input.twitchMessageId?.startsWith("wtv:") ? "wtv" : "twitch")}::"StreamPlatform"
+      ${verifiedRoom ? Prisma.empty : Prisma.sql`AND streamer.login = ${input.streamerLogin}`}
       AND (${input.streamerExternalId ?? null}::text IS NULL OR streamer."twitchUserId" = ${input.streamerExternalId ?? null})
     ORDER BY session."startedAt" DESC
     LIMIT 1
@@ -761,7 +867,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       console.log(`[download] reused asset=${result.asset.id} chatPost=${result.postId}`);
       if (wtvMessageId || input.platform === "kick") continue; // The post transaction queued its public copy.
       await publishStoredTelegramMedia(result.asset, {
-        streamerLogin: input.streamerLogin,
+        streamerLogin: context.streamerLogin ?? input.streamerLogin,
         sourcePlatform: input.platform,
         streamStartedAt: context.startedAt,
         authorName: input.authorName,
@@ -800,38 +906,60 @@ function parseEventSubTimestamp(value: string | undefined): Date {
   return Number.isNaN(date.getTime()) ? new Date() : date;
 }
 
-async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Promise<void> {
-  const params = new URLSearchParams();
-  const logins = channelLogins();
-  for (const login of logins) params.append("login", login);
-  const response = await fetch(`https://api.twitch.tv/helix/users?${params}`, {
-    signal: twitchDeadline(signal),
-    headers: { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) throw new Error(`Twitch users failed: ${response.status} channels=${logins.join(",")} body=${await response.text()}`);
-  const body = (await response.json()) as { data: Array<{ id: string; login: string; display_name: string }> };
-  console.log(`[twitch] synced users=${body.data.map((user) => user.login).join(",") || "none"}`);
-  for (const user of body.data) {
-    await prisma.streamer.upsert({
-      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: user.id } },
-      create: {
-        twitchUserId: user.id,
-        login: user.login.toLowerCase(),
-        displayName: user.display_name,
-        lastStatus: "unknown",
-        lastCheckedAt: new Date(),
-      },
-      update: {
-        login: user.login.toLowerCase(),
-        displayName: user.display_name,
-      },
+async function queryTwitchAccounts<T>(resource: "users" | "streams", logins: string[], token: string, signal?: AbortSignal): Promise<T[]> {
+  const accounts = logins.map(login => ({ login, id: configuredTwitchAccounts.get(login) }));
+  const items: T[] = [];
+  for (let offset = 0; offset < accounts.length; offset += 100) {
+    const params = new URLSearchParams();
+    if (resource === "streams") params.set("first", "100");
+    for (const { login, id } of accounts.slice(offset, offset + 100)) {
+      const key = resource === "users" ? (id ? "id" : "login") : (id ? "user_id" : "user_login");
+      params.append(key, id ?? login);
+    }
+    const response = await fetch(`https://api.twitch.tv/helix/${resource}?${params}`, {
+      signal: twitchDeadline(signal),
+      headers: { "Client-ID": env.TWITCH_CLIENT_ID ?? "", Authorization: `Bearer ${token}` },
     });
+    if (!response.ok) throw new Error(`Twitch ${resource} failed: ${response.status}`);
+    const page = await response.json() as { data: T[] };
+    items.push(...page.data);
+  }
+  return items;
+}
+
+async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Promise<void> {
+  const users = await queryTwitchAccounts<{ id: string; login: string; display_name: string }>("users", channelLogins(), token, signal);
+  console.log(`[twitch] synced users=${users.map(user => user.login).join(",") || "none"}`);
+  for (const user of users) {
+    // Managed identities are renamed explicitly in the bot, which checks archive privacy first.
+    if (!acceptsTwitchSource(user.login.toLowerCase(), user.id)) continue;
+    await upsertTwitchProfile(user.id, user.login.toLowerCase(), user.display_name);
   }
 }
 
 let configuredTwitchChannels: string[] | undefined;
-export function setTwitchChannels(channels: string[]): void {
-  configuredTwitchChannels = [...new Set(channels)];
+let configuredTwitchAccounts = new Map<string, string>();
+let disabledTwitchAccounts = new Set<string>();
+function acceptsTwitchSource(login: string, accountId?: string): boolean {
+  const expected = configuredTwitchAccounts.get(login);
+  return channelLogins().includes(login) && (!expected || expected === accountId) &&
+    (!accountId || !disabledTwitchAccounts.has(accountId));
+}
+
+export function setTwitchChannels(channels: string[], accounts = new Map<string, string>(), disabled = new Set<string>()): void {
+  const next = [...new Set(channels)];
+  if (configuredTwitchChannels?.length === next.length && next.every(login => configuredTwitchChannels!.includes(login)) &&
+      accounts.size === configuredTwitchAccounts.size && [...accounts].every(([login, id]) => configuredTwitchAccounts.get(login) === id) &&
+      disabled.size === disabledTwitchAccounts.size && [...disabled].every(id => disabledTwitchAccounts.has(id))) return;
+  for (const login of polledLogins) {
+    if (!next.includes(login) || accounts.get(login) !== configuredTwitchAccounts.get(login)) polledLogins.delete(login);
+  }
+  configuredTwitchChannels = next;
+  configuredTwitchAccounts = accounts;
+  disabledTwitchAccounts = disabled;
+  nextChatMembershipCheckAt = 0;
+  nextProfileSyncAt = 0;
+  nextEventSubSyncAt = 0;
 }
 function channelLogins(): string[] {
   return configuredTwitchChannels ?? env.TWITCH_CHANNELS.split(",")
@@ -851,23 +979,22 @@ async function getActiveOrGraceSession(streamerId: string, seenAt: Date) {
   });
 }
 
-async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
+async function upsertTwitchProfile(externalId: string, login: string, displayName: string, status?: "online") {
   const streamer = await prisma.streamer.upsert({
-    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: stream.user_id } },
-    create: {
-      twitchUserId: stream.user_id,
-      login: stream.user_login.toLowerCase(),
-      displayName: stream.user_name,
-      lastStatus: "online",
-      lastCheckedAt: new Date(),
-    },
-    update: {
-      login: stream.user_login.toLowerCase(),
-      displayName: stream.user_name,
-      lastStatus: "online",
-      lastCheckedAt: new Date(),
-    },
+    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: externalId } },
+    create: { twitchUserId: externalId, login, displayName, lastStatus: status ?? "unknown", lastCheckedAt: new Date() },
+    update: { displayName, ...(status ? { lastStatus: status, lastCheckedAt: new Date() } : {}) },
   });
+  if (streamer.login && streamer.login !== login) {
+    // Existing privacy rules use logins. A Helix or EventSub rename must not expose old archive posts.
+    const mayRename = privateStreamerLogins.has(login) ? {} : { NOT: { login: { in: [...privateStreamerLogins] } } };
+    await prisma.streamer.updateMany({ where: { id: streamer.id, login: streamer.login, ...mayRename }, data: { login } });
+  }
+  return streamer;
+}
+
+async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
+  const streamer = await upsertTwitchProfile(stream.user_id, stream.user_login.toLowerCase(), stream.user_name, "online");
 
   const active = await prisma.streamSession.findFirst({
     where: { streamerId: streamer.id, status: "live" },
@@ -907,15 +1034,19 @@ async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
 
 async function markStreamerOffline(login: string, externalId?: string) {
   return prisma.streamSession.updateMany({
-    where: { streamer: { platform: "twitch", login, ...(externalId ? { twitchUserId: externalId } : {}) }, status: "live", endedAt: null },
+    where: { streamer: { platform: "twitch", ...(externalId ? { twitchUserId: externalId } : { login }) }, status: "live", endedAt: null },
     data: { endedAt: new Date() },
   });
 }
 
 async function finalizeExpiredGraceSessions(logins: string[]): Promise<void> {
   const cutoff = new Date(Date.now() - offlineGraceMs);
+  const ids = logins.flatMap(login => configuredTwitchAccounts.get(login) ?? []);
+  const unmanaged = logins.filter(login => !configuredTwitchAccounts.has(login));
   const update = await prisma.streamSession.updateMany({
-    where: { streamer: { platform: "twitch", login: { in: logins } }, status: "live", endedAt: { lt: cutoff } },
+    where: { streamer: { platform: "twitch", ...(ids.length
+      ? { OR: [{ login: { in: unmanaged } }, { twitchUserId: { in: ids } }] } : { login: { in: logins } }) },
+      status: "live", endedAt: { lt: cutoff } },
     data: { status: "ended" },
   });
   if (update.count > 0) console.log(`[twitch] finalized grace sessions=${update.count}`);

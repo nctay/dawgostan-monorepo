@@ -84,6 +84,10 @@ export function configureWtvSources(sources: { twitch: string[]; wtv: string[] }
   for (const login of sources.wtv) recentMessageIdsByChannel.set(login, new Map());
 }
 
+export function updateTwitchSourcesForSessionCleanup(logins: string[]): void {
+  configuredTwitchChannels = logins;
+}
+
 export async function pollWtvStreams(signal?: AbortSignal): Promise<void> {
   const tasks = Array.from(recentMessageIdsByChannel, ([channel, recentMessageIds]) => ({
     code: "wtv_task_failed", title: "Не удалось проверить WTV-стримы", component: "wtv",
