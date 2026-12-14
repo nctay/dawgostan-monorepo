@@ -125,20 +125,31 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     const { privateStreamerLogins } = await import("../env.js");
     const { pollTwitchStreams, setTwitchChannels } = await import("./twitch.js");
     const alias = "renamed_account";
+    let live = true;
     privateStreamerLogins.add(login);
     setTwitchChannels([alias], new Map([[alias, login]]));
     vi.stubGlobal("fetch", async (input: string) => {
       const url = new URL(input);
       if (url.pathname === "/oauth2/token") return Response.json({ access_token: "fixture", expires_in: 3600 });
       if (url.pathname === "/helix/users") return Response.json({ data: [{ id: login, login: alias, display_name: alias }] });
-      return Response.json({ data: [{ id: "stream", user_id: login, user_login: alias, user_name: alias,
-        started_at: new Date().toISOString() }] });
+      return Response.json({ data: live ? [{ id: "stream", user_id: login, user_login: alias, user_name: alias,
+        started_at: new Date().toISOString() }] : [] });
     });
     try {
       await pollTwitchStreams();
       expect(await db.streamer.findUnique({ where: { id: streamerId } })).toMatchObject({ login, lastStatus: "online" });
       await receive(`#${alias}`, { id: "verified-alias", "room-id": login }, `${urlPrefix}verified-alias.png`, false);
       expect(await db.chatPost.findFirst({ where: { rawTwitchMessageId: "verified-alias" } })).toMatchObject({ streamSessionId: sessionId });
+      live = false;
+      await pollTwitchStreams();
+      const session = await db.streamSession.findUniqueOrThrow({ where: { id: sessionId } });
+      expect(session.endedAt).toBeInstanceOf(Date);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(+session.endedAt! + 31 * 60_000);
+      await pollTwitchStreams();
+      expect(await db.streamSession.findUnique({ where: { id: sessionId } })).toMatchObject({ status: "ended" });
+      await receive(`#${alias}`, { id: "alias-offline", "room-id": login }, `${urlPrefix}alias-offline.png`, false);
+      expect(await db.chatPost.count({ where: { rawTwitchMessageId: "alias-offline" } })).toBe(0);
     } finally {
       privateStreamerLogins.delete(login);
       setTwitchChannels([login]);

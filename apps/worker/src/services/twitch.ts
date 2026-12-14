@@ -119,6 +119,7 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
   const requested = channelLogins();
   const liveStreams = await queryTwitchAccounts<TwitchStream>("streams", requested, token, signal);
   const liveLogins = new Set(liveStreams.map(stream => stream.user_login.toLowerCase()));
+  const liveIds = new Set(liveStreams.map(stream => stream.user_id));
   console.log(`[twitch] poll channels=${channelLogins().join(",")} live=${[...liveLogins].join(",") || "none"}`);
 
   for (const stream of liveStreams) {
@@ -129,12 +130,13 @@ async function refreshTwitchStreams(signal?: AbortSignal): Promise<void> {
 
   for (const login of requested) {
     if (!channelLogins().includes(login)) continue;
-    if (!liveLogins.has(login)) {
+    const accountId = configuredTwitchAccounts.get(login);
+    if (!(accountId ? liveIds.has(accountId) : liveLogins.has(login))) {
       const streamerUpdate = await prisma.streamer.updateMany({
-        where: { platform: "twitch", login },
+        where: { platform: "twitch", ...(accountId ? { twitchUserId: accountId } : { login }) },
         data: { lastStatus: "offline", lastCheckedAt: new Date() },
       });
-      const sessionUpdate = await markStreamerOffline(login);
+      const sessionUpdate = await markStreamerOffline(login, accountId);
       console.log(`[twitch] offline login=${login} streamers=${streamerUpdate.count} sessions=${sessionUpdate.count}`);
     }
   }
@@ -1032,15 +1034,19 @@ async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
 
 async function markStreamerOffline(login: string, externalId?: string) {
   return prisma.streamSession.updateMany({
-    where: { streamer: { platform: "twitch", login, ...(externalId ? { twitchUserId: externalId } : {}) }, status: "live", endedAt: null },
+    where: { streamer: { platform: "twitch", ...(externalId ? { twitchUserId: externalId } : { login }) }, status: "live", endedAt: null },
     data: { endedAt: new Date() },
   });
 }
 
 async function finalizeExpiredGraceSessions(logins: string[]): Promise<void> {
   const cutoff = new Date(Date.now() - offlineGraceMs);
+  const ids = logins.flatMap(login => configuredTwitchAccounts.get(login) ?? []);
+  const unmanaged = logins.filter(login => !configuredTwitchAccounts.has(login));
   const update = await prisma.streamSession.updateMany({
-    where: { streamer: { platform: "twitch", login: { in: logins } }, status: "live", endedAt: { lt: cutoff } },
+    where: { streamer: { platform: "twitch", ...(ids.length
+      ? { OR: [{ login: { in: unmanaged } }, { twitchUserId: { in: ids } }] } : { login: { in: logins } }) },
+      status: "live", endedAt: { lt: cutoff } },
     data: { status: "ended" },
   });
   if (update.count > 0) console.log(`[twitch] finalized grace sessions=${update.count}`);
