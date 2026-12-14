@@ -71,6 +71,7 @@ type EventSubEvent = {
 let appToken: { value: string; expiresAt: number } | null = null;
 let chatClient: InstanceType<typeof tmi.Client> | null = null;
 let chatConnecting = false;
+const joiningChatChannels = new Set<string>();
 let nextChatMembershipCheckAt = 0;
 let nextProfileSyncAt = 0;
 const polledLogins = new Set<string>();
@@ -287,13 +288,15 @@ class WorkerChatClient extends tmi.Client {
     return super.connect();
   }
 
-  override join(channel: string): Promise<[string]> {
+  override async join(channel: string): Promise<[string]> {
     // tmi queues JOINs during connect. Recheck the roster when each queued JOIN runs.
     const login = channel.replace(/^#/, "").toLowerCase();
-    if (chatClient !== this || twitchShutdown.signal.aborted || !channelLogins().includes(login)) {
-      return Promise.resolve([`#${login}`]);
+    if (chatClient !== this || twitchShutdown.signal.aborted || !channelLogins().includes(login) || joiningChatChannels.has(login)) {
+      return [`#${login}`];
     }
-    return super.join(channel);
+    joiningChatChannels.add(login);
+    try { return await super.join(channel); }
+    finally { joiningChatChannels.delete(login); }
   }
 }
 
@@ -426,17 +429,7 @@ export async function handleEventSubMessage(raw: string, signal?: AbortSignal): 
   if (message.metadata.subscription_type === "stream.online") {
     await writeLiveStatus(event.broadcaster_user_id, async () => {
       console.log(`[eventsub] stream.online ${login}`);
-      const streamer = await prisma.streamer.upsert({
-        where: { platform_twitchUserId: { platform: "twitch", twitchUserId: event.broadcaster_user_id } },
-        create: {
-          twitchUserId: event.broadcaster_user_id,
-          login,
-          displayName: event.broadcaster_user_name,
-          lastStatus: "online",
-          lastCheckedAt: new Date(),
-        },
-        update: { login, lastStatus: "online", lastCheckedAt: new Date(), displayName: event.broadcaster_user_name },
-      });
+      const streamer = await upsertTwitchProfile(event.broadcaster_user_id, login, event.broadcaster_user_name, "online");
       const active = await prisma.streamSession.findFirst({ where: { streamerId: streamer.id, status: "live" } });
       if (active && (!active.twitchStreamId || active.twitchStreamId === event.id || isWithinOfflineGrace(active.endedAt, event.started_at ? new Date(event.started_at) : new Date()))) {
         await prisma.streamSession.update({
@@ -566,13 +559,17 @@ async function writeLiveStatus(accountId: string, write: () => Promise<void>): P
   }
 }
 
+export function twitchLiveStatusWritePending(): boolean {
+  return liveStatusWrites.size > 0;
+}
+
 export function twitchCollectionApplied(login: string, accountId: string, enabled: boolean): boolean {
   if (chatConnecting) return false;
-  const joined = chatClient ? joinedChatChannels(chatClient).has(login) : false;
+  const joined = chatClient ? joinedChatChannels(chatClient) : new Set<string>();
   const subscribed = eventSubSession?.subscriptions.has(accountId) ?? false;
-  if (!enabled) return !channelLogins().includes(login) && !joined && !subscribed &&
-    !eventSubSession?.unconfirmed.has(accountId) && !liveStatusWrites.has(accountId);
-  return joined && polledLogins.has(login) && (!eventSubEnabled() || subscribed);
+  if (!enabled) return !channelLogins().includes(login) && !subscribed && !eventSubSession?.unconfirmed.has(accountId) &&
+    !liveStatusWrites.has(accountId) && ![...joined, ...joiningChatChannels].some(channel => !channelLogins().includes(channel));
+  return joined.has(login) && polledLogins.has(login) && (!eventSubEnabled() || subscribed);
 }
 
 export function eventSubSubscriptionSpecs(broadcasterUserId: string): Array<{ type: string; version: string; condition: Record<string, string> }> {
@@ -611,6 +608,7 @@ async function handleChatMessageDeleteEvent(event: EventSubEvent, deletedAt: Dat
     console.warn(`[eventsub] deleted message ignored unknown-streamer login=${login}`);
     return;
   }
+  if (privateStreamerLogins.has(streamer.login)) return;
 
   const session = await getActiveOrGraceSession(streamer.id, deletedAt);
   if (!session) {
@@ -930,20 +928,7 @@ async function syncConfiguredStreamers(token: string, signal?: AbortSignal): Pro
   for (const user of users) {
     // Managed identities are renamed explicitly in the bot, which checks archive privacy first.
     if (!acceptsTwitchSource(user.login.toLowerCase(), user.id)) continue;
-    await prisma.streamer.upsert({
-      where: { platform_twitchUserId: { platform: "twitch", twitchUserId: user.id } },
-      create: {
-        twitchUserId: user.id,
-        login: user.login.toLowerCase(),
-        displayName: user.display_name,
-        lastStatus: "unknown",
-        lastCheckedAt: new Date(),
-      },
-      update: {
-        login: user.login.toLowerCase(),
-        displayName: user.display_name,
-      },
-    });
+    await upsertTwitchProfile(user.id, user.login.toLowerCase(), user.display_name);
   }
 }
 
@@ -989,23 +974,22 @@ async function getActiveOrGraceSession(streamerId: string, seenAt: Date) {
   });
 }
 
-async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
+async function upsertTwitchProfile(externalId: string, login: string, displayName: string, status?: "online") {
   const streamer = await prisma.streamer.upsert({
-    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: stream.user_id } },
-    create: {
-      twitchUserId: stream.user_id,
-      login: stream.user_login.toLowerCase(),
-      displayName: stream.user_name,
-      lastStatus: "online",
-      lastCheckedAt: new Date(),
-    },
-    update: {
-      login: stream.user_login.toLowerCase(),
-      displayName: stream.user_name,
-      lastStatus: "online",
-      lastCheckedAt: new Date(),
-    },
+    where: { platform_twitchUserId: { platform: "twitch", twitchUserId: externalId } },
+    create: { twitchUserId: externalId, login, displayName, lastStatus: status ?? "unknown", lastCheckedAt: new Date() },
+    update: { displayName, ...(status ? { lastStatus: status, lastCheckedAt: new Date() } : {}) },
   });
+  if (streamer.login && streamer.login !== login) {
+    // Existing privacy rules use logins. A Helix or EventSub rename must not expose old archive posts.
+    const mayRename = privateStreamerLogins.has(login) ? {} : { NOT: { login: { in: [...privateStreamerLogins] } } };
+    await prisma.streamer.updateMany({ where: { id: streamer.id, login: streamer.login, ...mayRename }, data: { login } });
+  }
+  return streamer;
+}
+
+async function upsertLiveStreamer(stream: TwitchStream): Promise<void> {
+  const streamer = await upsertTwitchProfile(stream.user_id, stream.user_login.toLowerCase(), stream.user_name, "online");
 
   const active = await prisma.streamSession.findFirst({
     where: { streamerId: streamer.id, status: "live" },

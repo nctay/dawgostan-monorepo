@@ -137,6 +137,14 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
     await receive(`#${baseline}`, { id: "baseline", "room-id": "456" }, direct("collection-baseline"), false);
     expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: "stopped" } })).toBe(0);
     expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: "baseline" } })).toBe(1);
+    const eventSession = await prisma.streamSession.create({ data: {
+      streamer: { create: { login: "event_guest", displayName: "Event guest", twitchUserId: "789" } },
+      startedAt: new Date(),
+    } });
+    await refreshTwitchCollection([baseline], false, [{ login: "event_guest", externalId: "789" }]);
+    await refreshTwitchCollection([baseline]);
+    expect(await prisma.streamSession.findUnique({ where: { id: eventSession.id } })).toMatchObject({ endedAt: expect.any(Date) });
+    expect(await prisma.streamSession.findFirst({ where: { streamer: { login: baseline } } })).toMatchObject({ endedAt: null });
     await prisma.chatPost.deleteMany({ where: { rawTwitchMessageId: { in: ["baseline", "collected"] } } });
   });
 

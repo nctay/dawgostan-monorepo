@@ -121,6 +121,28 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
     }
   });
 
+  it("preserves an existing private login when a configured alias matches the Twitch ID", async () => {
+    const { privateStreamerLogins } = await import("../env.js");
+    const { pollTwitchStreams, setTwitchChannels } = await import("./twitch.js");
+    const alias = "renamed_account";
+    privateStreamerLogins.add(login);
+    setTwitchChannels([alias], new Map([[alias, login]]));
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === "/oauth2/token") return Response.json({ access_token: "fixture", expires_in: 3600 });
+      if (url.pathname === "/helix/users") return Response.json({ data: [{ id: login, login: alias, display_name: alias }] });
+      return Response.json({ data: [{ id: "stream", user_id: login, user_login: alias, user_name: alias,
+        started_at: new Date().toISOString() }] });
+    });
+    try {
+      await pollTwitchStreams();
+      expect(await db.streamer.findUnique({ where: { id: streamerId } })).toMatchObject({ login, lastStatus: "online" });
+    } finally {
+      privateStreamerLogins.delete(login);
+      setTwitchChannels([login]);
+    }
+  });
+
   it("expires previously offline w.tv sessions during an outage and after configuration removal", async () => {
     await useWtvAccount();
     vi.useFakeTimers({ toFake: ["Date"] });

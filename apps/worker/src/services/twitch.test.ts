@@ -113,6 +113,7 @@ describe("twitch stream session grace", () => {
     prismaMock.streamer.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.streamSession.updateMany.mockResolvedValue({ count: 0 });
     prismaMock.streamer.upsert.mockClear();
+    prismaMock.streamer.upsert.mockResolvedValue({ id: "streamer", login: "streamer" });
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       expect(init.signal).toBeInstanceOf(AbortSignal);
       const route = new URL(url).pathname;
