@@ -144,6 +144,7 @@ model Streamer {
   chatMessages    TwitchChatMessage[]
   deletedMessages DeletedChatMessage[]
   twitchCollection TwitchCollectionSetting?
+  publicationWindows ArchiveChannelSource[]
 
   @@unique([platform, twitchUserId])
   @@unique([platform, login])
@@ -509,4 +510,36 @@ model ArchiveEvent {
   updatedAt DateTime @updatedAt
 
   @@map("archive_events")
+}
+
+enum ArchiveChannelStatus {
+  idle
+  active
+  finished
+  disabled
+}
+
+model ArchiveChannel {
+  chatId    String               @id
+  title     String
+  username  String?
+  status    ArchiveChannelStatus @default(idle)
+  revision  Int                  @default(0)
+  sources   ArchiveChannelSource[]
+
+  @@map("archive_channels")
+}
+
+model ArchiveChannelSource {
+  id         String   @id @default(cuid())
+  chatId     String
+  streamerId String
+  startsAt   DateTime
+  endsAt     DateTime?
+  retiredAt  DateTime?
+  channel    ArchiveChannel @relation(fields: [chatId], references: [chatId], onDelete: Cascade)
+  streamer   Streamer       @relation(fields: [streamerId], references: [id], onDelete: Cascade)
+
+  @@index([chatId, streamerId, startsAt])
+  @@map("archive_channel_sources")
 }

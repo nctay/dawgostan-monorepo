@@ -43,6 +43,7 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     await prisma.topicDelivery.deleteMany();
     await prisma.topicDeliveryGroup.deleteMany();
     await prisma.archiveEvent.deleteMany();
+    await prisma.archiveChannel.deleteMany();
     await prisma.blockedMedia.deleteMany();
     await prisma.streamer.deleteMany();
     await prisma.asset.deleteMany();
@@ -90,6 +91,41 @@ describe.skipIf(!databaseUrl)("explicit topic delivery on PostgreSQL", () => {
     }, include: { asset: true, streamSession: { include: { streamer: true } } } });
   }
   function advance(ms = 1101) { vi.setSystemTime(Date.now() + ms); }
+
+  it("records an in-flight batch but does not send the rest of its album after a managed channel stops", async () => {
+    const { prisma } = await import("../prisma.js");
+    const post = await storedPost({ parts: 12 });
+    const chatId = "-100701";
+    await prisma.archiveChannel.create({ data: { chatId, title: "Test channel", status: "active",
+      sources: { create: { streamerId: post.streamSession.streamerId, startsAt: post.postedAt } } } });
+    const { enqueueTopicDelivery, processTopicDeliveries, getTopicDelivery } = await import("./topic-delivery.js");
+    const delivery = await enqueueTopicDelivery({ scope: "archive-channel", destination: { chatId, messageThreadId: 0 },
+      chatPostId: post.id, assetId: post.assetId! });
+    accept();
+    const accepted = serve.getMockImplementation()!;
+    let startResponse!: () => void, releaseResponse!: () => void;
+    const started = new Promise<void>(resolve => { startResponse = resolve; });
+    const release = new Promise<void>(resolve => { releaseResponse = resolve; });
+    serve.mockImplementationOnce(async (req, res) => {
+      startResponse();
+      await release;
+      await accepted(req, res);
+    });
+    const worker = processTopicDeliveries();
+    try {
+      await started;
+      await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
+        await tx.topicDelivery.update({ where: { id: delivery!.id }, data: { destinationRetired: true } });
+      });
+    } finally { releaseResponse(); await worker; }
+    expect(await getTopicDelivery(delivery!.id)).toMatchObject({
+      status: "skipped", nextFileOffset: 10, messageIds: Array.from({ length: 10 }, (_, i) => 100 + i),
+      attempts: [{ status: "delivered" }],
+    });
+    await processTopicDeliveries();
+    expect(requests.map(request => request.method)).toEqual(["sendMediaGroup"]);
+  });
 
   it("reuses one stored asset in the old channel and two topics, once per scope and destination", async () => {
     accept();

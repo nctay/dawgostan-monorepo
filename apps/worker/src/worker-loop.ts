@@ -6,7 +6,7 @@ import { processDownloadQueue, recoverInterruptedDownloadJobs, waitForDownloadQu
 import { prisma } from "./prisma.js";
 import { runPolls } from "./polling.js";
 import { processPublicReposts } from "./services/public-reposts.js";
-import { processEventRouting } from "./services/event-routing.js";
+import { processArchiveChannelRouting, processEventRouting } from "./services/event-routing.js";
 import { processTopicDeliveries } from "./services/topic-delivery.js";
 import { planCollectorSources, eventWtvWindows, twitchEventAccounts } from "./services/event-sources.js";
 import { refreshTwitchCollection } from "./services/twitch-collection.js";
@@ -15,6 +15,7 @@ import { twitchChannels, wtvChannels, kickChannels } from "./env.js";
 const tasks = [
   { run: processRetiredWtvMessages, intervalMs: 1000, code: "wtv_retired_queue_failed", title: "Не удалось обработать сохранённые ссылки WTV", component: "wtv" },
   { run: processEventRouting, intervalMs: 1000, code: "event_routing_failed", title: "Маршрутизация ивента остановилась", component: "telegram" },
+  { run: processArchiveChannelRouting, intervalMs: 5000, code: "archive_channel_routing_failed", title: "Не удалось подготовить публикации в каналы", component: "telegram" },
   { run: processTopicDeliveries, intervalMs: 1000, code: "topic_delivery_failed", title: "Доставка в темы остановилась", component: "telegram" },
   { run: (signal?: AbortSignal) => processKickInbox(signal ?? new AbortController().signal), intervalMs: 1000, code: "kick_inbox_failed", title: "Не удалось обработать сохранённый Kick-чат", component: "kick" },
   { run: processPublicReposts, code: "public_repost_failed", title: "Не удалось обработать повторную публикацию", component: "telegram" },

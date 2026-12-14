@@ -1,4 +1,5 @@
 import type { Prisma } from "@prisma/client";
+import { archiveChannelDeliveryScope } from "@dawgostan/core";
 import { privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
@@ -37,16 +38,27 @@ export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
   }
   const post = await allowedPost(prisma, chatPostId, assetId);
   if (!post) return null;
+  const managedChannel = scope === archiveChannelDeliveryScope;
   return prisma.$transaction(async tx => {
+    if (managedChannel) {
+      if (messageThreadId !== 0) return null;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
+      const source = await tx.archiveChannelSource.findFirst({ where: {
+        chatId, streamerId: post.streamSession.streamerId, retiredAt: null, startsAt: { lte: post.postedAt },
+        OR: [{ endsAt: null }, { endsAt: { gt: post.postedAt } }],
+      }, select: { streamerId: true } });
+      if (!source) return null;
+    }
     await tx.topicDelivery.createMany({ data: [{ scope, chatId, messageThreadId, chatPostId, assetId }], skipDuplicates: true });
     const delivery = await tx.topicDelivery.findUniqueOrThrow({
       where: { scope_chatId_messageThreadId_assetId: { scope, chatId, messageThreadId, assetId } },
     });
-    // An unsent privacy cancellation must not consume a later permitted source's claim.
+    // Let a new eligible source claim an asset whose earlier delivery was conclusively unsent.
     if (delivery.status === "skipped") await tx.topicDelivery.updateMany({
-      where: { id: delivery.id, status: "skipped", destinationRetired: false, nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
+      where: { id: delivery.id, status: "skipped", ...(!managedChannel ? { destinationRetired: false } : {}),
+        nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
         attempts: { none: { status: { in: ["sending", "delivered", "unknown"] } } } },
-      data: { chatPostId, status: "pending", nextAttemptAt: new Date(), lastError: null },
+      data: { chatPostId, destinationRetired: false, status: "pending", nextAttemptAt: new Date(), lastError: null },
     });
     return tx.topicDelivery.findUniqueOrThrow({ where: { id: delivery.id } });
   });
@@ -61,6 +73,11 @@ export async function retryTopicDelivery(id: string): Promise<boolean> {
   const retried = await prisma.topicDelivery.updateMany({ where: { id, status: "failed", destinationRetired: false },
     data: { status: "pending", nextAttemptAt: new Date(), lastError: null } });
   return retried.count > 0;
+}
+
+async function skipRetiredDelivery(tx: Prisma.TransactionClient, id: string) {
+  await tx.topicDelivery.updateMany({ where: { id, destinationRetired: true, status: { in: ["pending", "failed"] } },
+    data: { status: "skipped", nextAttemptAt: null, lastError: "Destination has been retired" } });
 }
 
 /** Operator reconciliation only: Telegram cannot supply an idempotency key for a lost response. */
@@ -87,6 +104,7 @@ export async function resolveUnknownTopicDelivery(id: string, result: { outcome:
         messageIds: { push: ids }, nextAttemptAt: complete ? null : new Date(), lastError: null } });
       await tx.topicDeliveryAttempt.update({ where: { id: attempt.id }, data: { status: "delivered", messageIds: ids, lastError: null, finishedAt: new Date() } });
     }
+    if (delivery.destinationRetired) await skipRetiredDelivery(tx, id);
     return true;
   });
 }
@@ -170,6 +188,25 @@ async function recoverAbandonedBatches() {
   }
 }
 
+async function startArchiveChannelSend(where: Prisma.TopicDeliveryWhereInput, chatId: string, signal: AbortSignal,
+  send: () => ReturnType<typeof sendStoredTelegramMediaBatch>) {
+  let request: ReturnType<typeof sendStoredTelegramMediaBatch> | undefined;
+  try {
+    await prisma.$transaction(async tx => {
+      // Share the stop action's lock up to dispatch, without keeping it during the Telegram round trip.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
+      const active = await tx.topicDelivery.findFirst({ where: { ...where, destinationRetired: false }, select: { id: true } });
+      if (!active || signal.aborted) return;
+      request = send();
+      void request.catch(() => {});
+    });
+  } catch (error) {
+    // The transaction only reads. Once dispatch starts, record its Telegram result even if the lock transaction fails.
+    if (!request) throw error;
+  }
+  return request && { request };
+}
+
 export async function processTopicDeliveries(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;
   await recoverAbandonedBatches();
@@ -180,18 +217,23 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
     const batch = await reserveBatch(candidate.id);
     if (!batch) continue;
     const sendingWhere = { id: batch.delivery.id, status: "sending", attempts: { some: { id: batch.attempt.id, status: "sending" } } } satisfies Prisma.TopicDeliveryWhereInput;
-    if (signal?.aborted) {
-      await prisma.$transaction(async tx => {
-        const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: { status: "pending", nextAttemptAt: new Date() } });
-        if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "failed", lastError: "Cancelled before request", finishedAt: new Date() } });
-      });
-      return;
-    }
     let messageIds: number[];
+    const managedChannel = batch.delivery.scope === archiveChannelDeliveryScope;
     try {
       const requestSignal = AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
-      const sent = await sendStoredTelegramMediaBatch(batch.delivery.chatId, batch.asset, batch.caption, batch.delivery.nextFileOffset,
+      const send = () => sendStoredTelegramMediaBatch(batch.delivery.chatId, batch.asset, batch.caption, batch.delivery.nextFileOffset,
         { messageThreadId: batch.delivery.messageThreadId || undefined, signal: requestSignal });
+      const started = signal?.aborted ? undefined : managedChannel
+        ? await startArchiveChannelSend(sendingWhere, batch.delivery.chatId, requestSignal, send) : { request: send() };
+      if (!started) {
+        await prisma.$transaction(async tx => {
+          const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: { status: "pending", nextAttemptAt: new Date() } });
+          if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "failed", lastError: "Cancelled before request", finishedAt: new Date() } });
+          if (managedChannel) await skipRetiredDelivery(tx, candidate.id);
+        });
+        continue;
+      }
+      const sent = await started.request;
       messageIds = sent.message_ids ?? [sent.message_id];
       if (messageIds.length !== batch.attempt.itemCount || new Set(messageIds).size !== messageIds.length || messageIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
         messageIds = [...new Set(messageIds.filter(id => Number.isSafeInteger(id) && id > 0))];
@@ -217,6 +259,7 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
         if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: {
           status: definiteRefusal ? "failed" : "unknown", lastError, finishedAt: new Date(),
         } });
+        if (managedChannel && definiteRefusal) await skipRetiredDelivery(tx, candidate.id);
         if (rateLimited) {
           await tx.topicDeliveryGroup.updateMany({ where: { chatId: batch.delivery.chatId, nextSendAt: { lt: retryAt } }, data: { nextSendAt: retryAt } });
         }
@@ -234,6 +277,7 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
         nextAttemptAt: complete ? null : new Date(), lastError: null,
       } });
       if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "delivered", messageIds, finishedAt: new Date() } });
+      if (managedChannel && !complete) await skipRetiredDelivery(tx, candidate.id);
     });
   }
 }

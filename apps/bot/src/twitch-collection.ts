@@ -11,7 +11,7 @@ const profileSchema = z.object({ id: z.string().regex(/^\d+$/), login: z.string(
 type Profile = z.infer<typeof profileSchema>;
 type Confirmation = { token: string; profile: Profile; enabled: boolean; revision: number; expiresAt: number };
 const eventRoster = z.array(z.object({ accounts: z.array(z.object({
-  platform: z.string(), login: z.string(), externalId: z.string(),
+  platform: z.enum(["twitch", "kick", "wtv"]), login: z.string(), externalId: z.string(),
   validFrom: z.string().optional(), validUntil: z.string().optional(),
 })) }));
 
@@ -43,24 +43,24 @@ async function resolveProfile(login: string): Promise<Profile | undefined> {
   return z.object({ data: z.array(profileSchema) }).parse(await response.json()).data.find(account => account.login === login);
 }
 
-function baselineLogins(): string[] {
+export function baselineLogins(): string[] {
   return (env.TWITCH_CHANNELS ?? "").split(",").map(login => login.trim().toLowerCase().replace(/^#+/, "")).filter(Boolean);
 }
 
-async function activeArchiveChannels() {
+export async function activeArchiveAccounts() {
   const now = new Date();
   const events = await prisma.archiveEvent.findMany({
     where: { startsAt: { lte: now }, supersededAt: null, OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
     select: { name: true, roster: true },
   });
   return events.flatMap(event => eventRoster.parse(event.roster).flatMap(person => person.accounts
-    .filter(account => account.platform === "twitch" && (!account.validFrom || new Date(account.validFrom) <= now) &&
+    .filter(account => (!account.validFrom || new Date(account.validFrom) <= now) &&
       (!account.validUntil || new Date(account.validUntil) > now))
     .map(account => ({ ...account, name: event.name }))));
 }
 
 async function showCollection(ctx: Context, offset = 0): Promise<void> {
-  const eventAccounts = await activeArchiveChannels();
+  const eventAccounts = (await activeArchiveAccounts()).filter(account => account.platform === "twitch");
   const inherited = new Set(baselineLogins());
   const streamers = await prisma.streamer.findMany({
     where: { platform: "twitch", OR: [{ login: { in: [...inherited] } }, { twitchUserId: { in: eventAccounts.map(account => account.externalId) } }, { twitchCollection: { isNot: null } }] },
@@ -139,14 +139,16 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     }
     const streamer = await prisma.streamer.findUnique({
       where: { platform_twitchUserId: { platform: "twitch", twitchUserId: profile.id } },
-      select: { login: true, twitchCollection: { select: { revision: true } } },
+      select: { login: true, twitchCollection: { select: { revision: true } },
+        publicationWindows: { where: { endsAt: null }, select: { channel: { select: { title: true } } } } },
     });
     const token = randomUUID();
     confirmations.set(adminId, { token, profile, enabled, revision: streamer?.twitchCollection?.revision ?? 0,
       expiresAt: Date.now() + confirmationMs });
     const destinations = enabled || privateStreamerLogins.has(profile.login) || (streamer && privateStreamerLogins.has(streamer.login)) ? [] : [...new Set([
       ...(env.TELEGRAM_PUBLIC_CHANNEL_ID && baselineLogins().includes(profile.login) ? ["Dawgostan"] : []),
-      ...(await activeArchiveChannels()).filter(account => account.externalId === profile.id).map(account => account.name),
+      ...(await activeArchiveAccounts()).filter(account => account.platform === "twitch" && account.externalId === profile.id).map(account => account.name),
+      ...(streamer?.publicationWindows ?? []).map(window => window.channel.title),
     ])];
     await ctx.reply(`${enabled ? "Включить" : "Остановить"} сбор Twitch-аккаунта ${profile.login}?` +
       (destinations.length ? `\nНовые медиа перестанут поступать в: ${destinations.join(", ")}.` : ""), {
