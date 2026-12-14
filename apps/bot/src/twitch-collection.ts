@@ -15,7 +15,7 @@ const eventRoster = z.array(z.object({ accounts: z.array(z.object({
   validFrom: z.string().optional(), validUntil: z.string().optional(),
 })) }));
 
-const statusText = { pending: "ожидает применения", applied: "применено", error: "не применено, worker повторит попытку" };
+const statusText = { pending: "ожидает применения", applied: "применено", error: "применено не полностью, worker повторит попытку" };
 
 function twitchLogin(input: string): string | undefined {
   try {
@@ -139,12 +139,12 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     }
     const streamer = await prisma.streamer.findUnique({
       where: { platform_twitchUserId: { platform: "twitch", twitchUserId: profile.id } },
-      select: { twitchCollection: { select: { revision: true } } },
+      select: { login: true, twitchCollection: { select: { revision: true } } },
     });
     const token = randomUUID();
     confirmations.set(adminId, { token, profile, enabled, revision: streamer?.twitchCollection?.revision ?? 0,
       expiresAt: Date.now() + confirmationMs });
-    const destinations = enabled || privateStreamerLogins.has(profile.login) ? [] : [...new Set([
+    const destinations = enabled || privateStreamerLogins.has(profile.login) || (streamer && privateStreamerLogins.has(streamer.login)) ? [] : [...new Set([
       ...(env.TELEGRAM_PUBLIC_CHANNEL_ID && baselineLogins().includes(profile.login) ? ["Dawgostan"] : []),
       ...(await activeArchiveChannels()).filter(account => account.externalId === profile.id).map(account => account.name),
     ])];
