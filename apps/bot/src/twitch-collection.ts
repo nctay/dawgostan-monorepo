@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { InlineKeyboard, type Bot, type Context } from "grammy";
 import { z } from "zod";
-import { env } from "./env.js";
+import { env, privateStreamerLogins } from "./env.js";
 import { prisma } from "./prisma.js";
 
 const pageSize = 10;
@@ -60,12 +60,19 @@ async function activeArchiveChannels() {
 }
 
 async function showCollection(ctx: Context, offset = 0): Promise<void> {
-  const inherited = new Set([...baselineLogins(), ...(await activeArchiveChannels()).map(account => account.login)]);
+  const eventAccounts = await activeArchiveChannels();
+  const inherited = new Set(baselineLogins());
   const streamers = await prisma.streamer.findMany({
-    where: { platform: "twitch", OR: [{ login: { in: [...inherited] } }, { twitchCollection: { isNot: null } }] },
-    select: { login: true, twitchCollection: { select: { enabled: true, status: true } } },
+    where: { platform: "twitch", OR: [{ login: { in: [...inherited] } }, { twitchUserId: { in: eventAccounts.map(account => account.externalId) } }, { twitchCollection: { isNot: null } }] },
+    select: { login: true, twitchUserId: true, twitchCollection: { select: { enabled: true, status: true } } },
   });
-  const settings = new Map(streamers.map(streamer => [streamer.login, streamer.twitchCollection]));
+  const byId = new Map(streamers.map(streamer => [streamer.twitchUserId, streamer]));
+  for (const account of eventAccounts) {
+    const current = byId.get(account.externalId);
+    if (!current?.twitchCollection) inherited.add(account.login);
+  }
+  const settings = new Map(streamers.filter(streamer => streamer.twitchCollection || inherited.has(streamer.login))
+    .map(streamer => [streamer.login, streamer.twitchCollection]));
   const logins = [...new Set([...inherited, ...settings.keys()])].sort();
   const page = logins.slice(offset, offset + pageSize);
   const keyboard = new InlineKeyboard();
@@ -88,11 +95,13 @@ async function saveSetting(confirmation: Confirmation, adminId: number) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`twitch-collection:${profile.id}`}))`;
     const key = { platform: "twitch" as const, twitchUserId: profile.id };
     const existing = await tx.streamer.findUnique({ where: { platform_twitchUserId: key }, include: { twitchCollection: true } });
-    if (existing?.twitchCollection?.enabled === enabled) return existing.twitchCollection.status;
+    const rename = enabled && existing && existing.login !== profile.login;
+    if (rename && privateStreamerLogins.has(existing.login) && !privateStreamerLogins.has(profile.login)) return "private_rename";
+    if (!rename && existing?.twitchCollection?.enabled === enabled) return existing.twitchCollection.status;
     if ((existing?.twitchCollection?.revision ?? 0) !== revision) return "stale";
     const streamer = existing ?? await tx.streamer.create({ data: { ...key, login: profile.login, displayName: profile.display_name } });
     // The verified ID owns the setting even if the display name changes.
-    if (existing && existing.login !== profile.login) {
+    if (rename) {
       await tx.streamer.update({ where: { id: streamer.id }, data: { login: profile.login, displayName: profile.display_name } });
     }
     await tx.twitchCollectionSetting.upsert({
@@ -115,7 +124,11 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     const adminId = ctx.from!.id;
     let profile: Profile | undefined;
     try {
-      profile = await resolveProfile(login);
+      const existing = !enabled && await prisma.streamer.findUnique({
+        where: { platform_login: { platform: "twitch", login } },
+        select: { twitchUserId: true, displayName: true },
+      });
+      profile = existing ? { id: existing.twitchUserId, login, display_name: existing.displayName } : await resolveProfile(login);
     } catch {
       await ctx.reply("Не удалось проверить аккаунт в Twitch. Попробуй ещё раз.");
       return;
@@ -131,7 +144,7 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     const token = randomUUID();
     confirmations.set(adminId, { token, profile, enabled, revision: streamer?.twitchCollection?.revision ?? 0,
       expiresAt: Date.now() + confirmationMs });
-    const destinations = enabled ? [] : [...new Set([
+    const destinations = enabled || privateStreamerLogins.has(profile.login) ? [] : [...new Set([
       ...(env.TELEGRAM_PUBLIC_CHANNEL_ID && baselineLogins().includes(profile.login) ? ["Dawgostan"] : []),
       ...(await activeArchiveChannels()).filter(account => account.externalId === profile.id).map(account => account.name),
     ])];
@@ -167,6 +180,7 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     confirmations.delete(ctx.from.id);
     const status = await saveSetting(confirmation, ctx.from.id);
     await ctx.reply(status === "stale" ? "Настройка уже изменилась. Открой /collect и повтори действие."
+      : status === "private_rename" ? "Старый логин защищён настройкой приватности. Перед подключением нового логина добавь его в список приватных."
       : `${confirmation.profile.login} · сбор ${confirmation.enabled ? "включён" : "выключен"} · ${statusText[status]}`, {
       reply_markup: new InlineKeyboard().text("Статус сбора", "collect:list:0"),
     });

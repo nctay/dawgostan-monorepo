@@ -10,6 +10,7 @@ describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
     const db = new PrismaClient({ datasourceUrl: databaseUrl! });
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
     const login = `collection_${suffix}`;
+    const renamed = `renamed_${suffix}`;
     const externalId = BigInt(`0x${suffix}`).toString();
     const admin = { id: 42, is_bot: false, first_name: "Admin" };
     const chat = { id: 42, type: "private" as const, first_name: "Admin" };
@@ -23,12 +24,14 @@ describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
     vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "42");
     vi.stubEnv("TELEGRAM_PUBLIC_BOT_TOKEN", "");
     vi.stubEnv("TELEGRAM_CONVERTER_BOT_TOKEN", "");
+    vi.stubEnv("TELEGRAM_PRIVATE_STREAMER_LOGINS", login);
     vi.stubEnv("TWITCH_CLIENT_ID", "client");
     vi.stubEnv("TWITCH_CLIENT_SECRET", "fixture");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (new URL(url).pathname === "/oauth2/token") return Response.json({ access_token: "fixture" });
-      expect(new URL(url).searchParams.get("login")).toBe(login);
-      return Response.json({ data: [{ id: externalId, login, display_name: login }] });
+      const requested = new URL(url).searchParams.get("login");
+      expect([login, renamed]).toContain(requested);
+      return Response.json({ data: [{ id: externalId, login: requested, display_name: requested }] });
     }));
     vi.spyOn(Api.prototype, "setMyCommands").mockResolvedValue(true);
     vi.spyOn(Api.prototype, "answerCallbackQuery").mockResolvedValue(true);
@@ -71,6 +74,11 @@ describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
       await command(link);
       await callback(confirmation());
       expect(await db.adminAuditLog.count({ where: { entityId: streamer.id } })).toBe(1);
+
+      await command(`/collect https://www.twitch.tv/${renamed}`);
+      await callback(confirmation());
+      expect(send.mock.calls.at(-1)?.[1]).toContain("защищён настройкой приватности");
+      expect(await db.streamer.findUnique({ where: { platform_twitchUserId: key } })).toMatchObject({ login });
 
       await db.twitchCollectionSetting.update({ where: { streamerId: streamer.id }, data: { status: "applied" } });
       await command("/collect");

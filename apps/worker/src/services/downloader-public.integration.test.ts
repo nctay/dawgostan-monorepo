@@ -15,6 +15,18 @@ vi.mock("@dawgostan/media-processing", async importOriginal => ({
   normalizePhotoForTelegram: async (filePath: string, mimeType: string) => ({ filePath, mimeType }),
 }));
 
+const irc = vi.hoisted(() => ({ on: vi.fn(), joined: new Set<string>() }));
+vi.mock("tmi.js", () => ({
+  default: { Client: class {
+    constructor(private options: { channels: string[] }) {}
+    on = irc.on;
+    async connect() { for (const login of this.options.channels) irc.joined.add(login); }
+    getChannels() { return [...irc.joined]; }
+    async join(login: string) { irc.joined.add(login); return [login]; }
+    async part(login: string) { irc.joined.delete(login); return [login]; }
+  } },
+}));
+
 describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL", () => {
   const schema = `download_public_${randomUUID().replaceAll("-", "")}`;
   const fixture = new URL(databaseUrl ?? "postgresql://localhost/test");
@@ -39,6 +51,10 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
   }
   beforeAll(async () => {
     vi.stubEnv("DATABASE_URL", fixture.href);
+    vi.stubEnv("TWITCH_CHANNELS", "baseline");
+    vi.stubEnv("TWITCH_CLIENT_ID", "fixture");
+    vi.stubEnv("TWITCH_CLIENT_SECRET", "fixture");
+    vi.stubEnv("TWITCH_EVENTSUB_USER_TOKEN", "");
     vi.stubEnv("WTV_CHANNELS", login);
     vi.stubEnv("KICK_CHANNELS", "kick_streamer_true,kick_streamer_false");
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "1:fixture");
@@ -63,6 +79,65 @@ describe.skipIf(!databaseUrl)("deferred public copies of downloads on PostgreSQL
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await prisma.$disconnect();
     vi.unstubAllEnvs();
+  });
+
+  it("applies Twitch collection until stopped and saves new account media only to the archive", async () => {
+    const { prisma } = await import("../prisma.js");
+    const { refreshTwitchCollection } = await import("./twitch-collection.js");
+    const { ensureChatConnected, pollTwitchStreams } = await import("./twitch.js");
+    const discovered = "collection_source";
+    const baseline = "baseline";
+    const source = await prisma.streamer.create({ data: { login: discovered, displayName: discovered, twitchUserId: "123" } });
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === "/oauth2/token") return Response.json({ access_token: "fixture", expires_in: 3600 });
+      if (url.pathname === "/helix/users") return Response.json({ data: [
+        { id: "123", login: discovered, display_name: discovered }, { id: "456", login: baseline, display_name: baseline },
+      ] });
+      if (url.pathname === "/helix/streams") {
+        const requested = url.searchParams.getAll("user_id");
+        return Response.json({ data: [
+          { id: "base-stream", user_id: "456", user_login: baseline, user_name: baseline, started_at: new Date(Date.now() - 60_000) },
+          ...(requested.includes("123") ? [{ id: "new-stream", user_id: "123", user_login: discovered, user_name: discovered,
+            started_at: new Date(Date.now() - 60_000) }] : []),
+        ] });
+      }
+      return new Response(url.href, { headers: { "content-type": "image/jpeg" } });
+    });
+    const upload = vi.spyOn(Api.prototype, "sendPhoto").mockResolvedValue(photo(39));
+    const copy = vi.spyOn(Api.prototype, "copyMessage").mockResolvedValue({ message_id: 139 });
+    await refreshTwitchCollection([baseline], true);
+    await ensureChatConnected();
+
+    await prisma.twitchCollectionSetting.create({ data: { streamerId: source.id, enabled: true,
+      requestedAt: new Date(Date.now() - 60_000) } });
+    await refreshTwitchCollection([baseline]);
+    expect(await prisma.twitchCollectionSetting.findUnique({ where: { streamerId: source.id } }))
+      .toMatchObject({ status: "error" });
+    await ensureChatConnected();
+    await pollTwitchStreams();
+    await refreshTwitchCollection([baseline]);
+    expect(await prisma.twitchCollectionSetting.findUnique({ where: { streamerId: source.id } }))
+      .toMatchObject({ status: "applied" });
+    const receive = irc.on.mock.calls.find(([event]) => event === "message")![1];
+    await receive(`#${discovered}`, { id: "collected", "room-id": "123" }, direct("collection-managed"), false);
+    await download();
+    expect(upload.mock.calls.map(([chat]) => chat)).toEqual([storage]);
+    expect(copy).not.toHaveBeenCalled();
+    expect(await prisma.chatPost.findFirst({ where: { rawTwitchMessageId: "collected" } })).toMatchObject({ status: "stored" });
+
+    await prisma.twitchCollectionSetting.update({ where: { streamerId: source.id },
+      data: { enabled: false, status: "pending", revision: 2 } });
+    await refreshTwitchCollection([baseline]);
+    await ensureChatConnected();
+    await refreshTwitchCollection([baseline]);
+    expect(await prisma.twitchCollectionSetting.findUnique({ where: { streamerId: source.id } }))
+      .toMatchObject({ enabled: false, status: "applied" });
+    await receive(`#${discovered}`, { id: "stopped", "room-id": "123" }, direct("collection-stopped"), false);
+    await receive(`#${baseline}`, { id: "baseline", "room-id": "456" }, direct("collection-baseline"), false);
+    expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: "stopped" } })).toBe(0);
+    expect(await prisma.chatPost.count({ where: { rawTwitchMessageId: "baseline" } })).toBe(1);
+    await prisma.chatPost.deleteMany({ where: { rawTwitchMessageId: { in: ["baseline", "collected"] } } });
   });
 
   it("drops an ignored queued author's public intent and publishes a permitted sibling of the shared download", async () => {

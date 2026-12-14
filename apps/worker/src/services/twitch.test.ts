@@ -93,7 +93,7 @@ vi.mock("tmi.js", () => ({
       disconnect = chatClientMock.disconnect;
       ws = { terminate: chatClientMock.terminate };
       getChannels = chatClientMock.getChannels;
-      join = chatClientMock.join;
+      join(channel: string) { return chatClientMock.join(channel); }
       part = chatClientMock.part;
       on = chatClientMock.on;
     },
@@ -262,6 +262,9 @@ describe("twitch chat membership", () => {
     expect(chatClientMock.part).toHaveBeenCalledWith("ahmad153");
     expect(chatClientMock.join).toHaveBeenCalledWith("new_streamer");
     expect(chatClientMock.connect).toHaveBeenCalledOnce();
+    const client = chatClientMock.on.mock.contexts[0] as { join(channel: string): Promise<unknown> };
+    await client.join("#ahmad153");
+    expect(chatClientMock.join).toHaveBeenCalledOnce();
     await message("#ahmad153", { id: "removed" }, "https://example.com/image.png", false);
     expect(prismaMock.$queryRaw).not.toHaveBeenCalled();
   });
@@ -289,6 +292,35 @@ describe("twitch chat membership", () => {
       await ensureEventSubConnected();
       expect(requests).toEqual(["add:1", "add:2", "delete:sub-2", "add:3"]);
       expect(eventSubMock.on.mock.calls.filter(([event]) => event === "close")).toHaveLength(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("finds and removes a subscription created before the response was lost", async () => {
+    const { handleEventSubMessage, ensureEventSubConnected, setTwitchChannels, twitchCollectionApplied } = await import("./twitch.js");
+    prismaMock.streamer.findMany.mockImplementation(async ({ where }) => where.login.in.includes("streamer")
+      ? [{ login: "streamer", twitchUserId: "1" }] : []);
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      requests.push(init.method ?? "GET");
+      if (init.method === "POST") throw new Error("lost acknowledgement");
+      if (init.method === "DELETE") {
+        expect(new URL(input).searchParams.get("id")).toBe("stored-on-twitch");
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ data: [{ id: "stored-on-twitch", type: "channel.chat.message_delete",
+        condition: { broadcaster_user_id: "1", user_id: envMock.TWITCH_EVENTSUB_USER_ID },
+        transport: { method: "websocket", session_id: "session" } }] });
+    });
+    try {
+      setTwitchChannels(["streamer"]);
+      ensureEventSubConnected();
+      await expect(handleEventSubMessage(JSON.stringify({ metadata: { message_type: "session_welcome" },
+        payload: { session: { id: "session" } } }))).rejects.toThrow("subscriptions failed");
+      setTwitchChannels([]);
+      expect(twitchCollectionApplied("streamer", "1", false)).toBe(false);
+      await ensureEventSubConnected();
+      expect(requests).toEqual(["POST", "GET", "DELETE"]);
+      expect(twitchCollectionApplied("streamer", "1", false)).toBe(true);
     } finally { vi.unstubAllGlobals(); }
   });
 
