@@ -98,6 +98,42 @@ describe("w.tv polling", () => {
     prismaMock.streamSession.updateMany.mockResolvedValue({ count: 0 });
   });
 
+  it("updates the polling roster without restarting the remaining channel", async () => {
+    const { pollWtvStreams, updateWtvSources, wtvCollectionApplied } = await import("./wtv.js");
+    const id = "27e9de60-7e72-4f4a-9b96-2b738ebee651";
+    const source = { login: "second", externalId: `wtv:${id}`, startsAt: new Date("2026-08-12T19:00:00Z") };
+    const fixtures = global.fetch;
+    const mock = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      if (String(url).includes(`/channels/${id}`)) {
+        return jsonResponse({ channel: { channelId: id, name: "second", live: false } });
+      }
+      return fixtures(url, init);
+    });
+    vi.stubGlobal("fetch", mock);
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    const running = pollWtvStreams(stop.signal);
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mock.mock.calls.filter(([url]) => String(url).includes("/profiles/by-nickname/kingkong_movie"))).toHaveLength(1);
+      updateWtvSources([{ login: "kingkong_movie" }, source]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(wtvCollectionApplied(source)).toBe(true);
+      expect(mock.mock.calls.filter(([url]) => String(url).includes("/profiles/by-nickname/kingkong_movie"))).toHaveLength(1);
+
+      updateWtvSources([{ login: "kingkong_movie" }], [source.externalId]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(wtvCollectionApplied(source)).toBe(false);
+      expect(mock.mock.calls.filter(([url]) => String(url).includes(`/channels/${id}`))).toHaveLength(1);
+      expect(mock.mock.calls.filter(([url]) => String(url).includes("/profiles/by-nickname/kingkong_movie"))).toHaveLength(2);
+    } finally {
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("creates a live session and passes w.tv chat media into the common ingestion path", async () => {
     const { pollWtvStreams } = await import("./wtv.js");
 

@@ -1,3 +1,4 @@
+import { parseWtvChannel } from "@dawgostan/core";
 import { z } from "zod";
 
 export const env = z
@@ -58,25 +59,6 @@ export const privateStreamerLogins = new Set(
     .map((login) => login.trim().toLowerCase())
     .filter(Boolean),
 );
-
-function parseWtvChannel(channel: string): string {
-  const trimmed = channel.trim();
-  if (!trimmed) return "";
-
-  try {
-    const url = new URL(trimmed);
-    if (url.hostname.toLowerCase() === "w.tv") {
-      return url.pathname.split("/").filter(Boolean)[0]?.toLowerCase() ?? "";
-    }
-  } catch {
-    // Not a URL; treat it as a nickname/id below.
-  }
-
-  return trimmed
-    .replace(/^@/, "")
-    .replace(/^\/+|\/+$/g, "")
-    .toLowerCase();
-}
 
 export const kickChannels = [...new Set(env.KICK_CHANNELS.split(",").map(channel => channel.trim().toLowerCase()).filter(Boolean))];
 if (kickChannels.length > 32 || kickChannels.some(channel => !/^[a-z0-9_-]{1,128}$/.test(channel))) {

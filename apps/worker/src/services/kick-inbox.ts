@@ -1,6 +1,6 @@
 import { prisma } from "../prisma.js";
 import { ingestChatMessage } from "./twitch.js";
-import { kickLog } from "./kick-api.js";
+import { kickLog } from "@dawgostan/core/kick-api";
 
 let lastCleanupAt = 0;
 let activeBatch: Promise<void> | undefined;

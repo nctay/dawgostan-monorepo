@@ -51,6 +51,9 @@ services:
     env_file:
       - path: .env
         required: true
+    environment:
+      KICK_CHANNELS: "${KICK_CHANNELS:-}"
+      WTV_CHANNELS: "${WTV_CHANNELS:-},pixel_bot"
     depends_on:
       postgres:
         condition: service_healthy

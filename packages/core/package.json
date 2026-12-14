@@ -13,6 +13,14 @@
     "./telegram-fetch": {
       "types": "./src/telegram-fetch.ts",
       "import": "./dist/telegram-fetch.js"
+    },
+    "./kick-api": {
+      "types": "./src/kick-api.ts",
+      "import": "./dist/kick-api.js"
+    },
+    "./wtv-api": {
+      "types": "./src/wtv-api.ts",
+      "import": "./dist/wtv-api.js"
     }
   },
   "scripts": {
@@ -23,7 +31,8 @@
   },
   "dependencies": {
     "ipaddr.js": "^2.2.0",
-    "node-fetch": "2.7.0"
+    "node-fetch": "2.7.0",
+    "zod": "^3.25.67"
   },
   "devDependencies": {
     "@types/node-fetch": "^2.6.13",

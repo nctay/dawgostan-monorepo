@@ -1,4 +1,5 @@
 import { extractUrls, hasSkipTelegramPublicTag, stripSkipTelegramPublicTag } from "@dawgostan/core";
+import { fetchWtvJson, fetchWtvProfileByNickname } from "@dawgostan/core/wtv-api";
 import type { Prisma, WtvPendingMessage } from "@prisma/client";
 import { prisma } from "../prisma.js";
 import { twitchChannels, wtvChannels } from "../env.js";
@@ -8,7 +9,8 @@ import { isWithinOfflineGrace, offlineGraceMs } from "./stream-grace.js";
 import { isSupportedMediaCandidateUrl } from "./redirect-resolver.js";
 import { logServiceAlert } from "../alert-log.js";
 import { claimWtvMessages, prepareWtvMessage, scopeWtvMessageIds } from "./wtv-short-links.js";
-import { runPolls } from "../polling.js";
+import { PollRoster, runChangingPolls, runPolls, type PollTask } from "../polling.js";
+import { unchangedSource, type CollectionSource } from "./platform-collection.js";
 
 type WtvProfileResponse = {
   profile: {
@@ -61,27 +63,71 @@ type PageMedia = {
   archived: boolean;
 };
 
-const profileApiUrl = "https://profiles-service.w.tv/api/v1";
 const searchApiUrl = "https://streams-search-service.w.tv/api/v1";
 const chatApiUrl = "https://chats-service.w.tv/api/v1";
-const wtvUserAgent =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const wtvMessagePageSize = 100;
 const wtvRetryBatchSize = 4;
 const maxConcurrentChannelPolls = 4;
 let configuredTwitchChannels = twitchChannels;
 type RetainedWtvWindow = { externalId: string; startsAt: Date; endsAt: Date | null };
 let eventWtvWindows: RetainedWtvWindow[] = [];
-const recentMessageIdsByChannel = new Map(wtvChannels.map((channel) => [channel, new Map<string, string>()]));
+const pollRoster = new PollRoster();
+let disabledWtvIds = new Set<string>();
+const wtvSources = new Map<string, { source: CollectionSource; abort: AbortController; task: PollTask; applied: boolean }>();
 const activeChannelPolls = new Map<string, { kind: "poll" | "expiry"; done: Promise<void> }>();
 const failedPolls = new Map<string, number>();
 const resolvedChannelIds = new Map<string, string>();
 
-export function configureWtvSources(sources: { twitch: string[]; wtv: string[] }, retainedEventWindows: RetainedWtvWindow[] = []): void {
+export function configureWtvSources(sources: { twitch: string[]; wtv: Array<string | CollectionSource> }, retainedEventWindows: RetainedWtvWindow[] = []): void {
   configuredTwitchChannels = sources.twitch;
   eventWtvWindows = retainedEventWindows;
-  recentMessageIdsByChannel.clear();
-  for (const login of sources.wtv) recentMessageIdsByChannel.set(login, new Map());
+  updateWtvSources(sources.wtv.map(source => typeof source === "string" ? { login: source } : source));
+}
+
+export function updateWtvSources(sources: CollectionSource[], disabled: string[] = []): void {
+  disabledWtvIds = new Set(disabled);
+  const next = new Map(sources.filter(source => {
+    const id = resolvedChannelIds.get(source.login);
+    return !id || !disabledWtvIds.has(`wtv:${id}`);
+  }).map(source => [source.login, source]));
+  for (const [login, current] of wtvSources) {
+    const source = next.get(login);
+    if (source && unchangedSource(current.source, source)) continue;
+    current.abort.abort();
+    wtvSources.delete(login);
+    const resolvedId = resolvedChannelIds.get(login);
+    if (!resolvedId || !disabledWtvIds.has(`wtv:${resolvedId}`)) resolvedChannelIds.delete(login);
+    failedPolls.delete(login);
+  }
+  for (const source of next.values()) {
+    if (wtvSources.has(source.login)) continue;
+    const abort = new AbortController();
+    const cache = new Map<string, string>();
+    const current = { source, abort, applied: false, task: {
+      code: "wtv_task_failed", title: "Не удалось проверить WTV-стримы", component: "wtv",
+      run: async (workerSignal?: AbortSignal) => {
+        const signal = workerSignal ? AbortSignal.any([workerSignal, abort.signal]) : abort.signal;
+        if (signal.aborted) return;
+        try {
+          await pollWtvChannel(source, cache, signal);
+          if (!signal.aborted) current.applied = true;
+        } catch (error) {
+          if (signal.aborted) return;
+          current.applied = false;
+          logServiceAlert({ code: "wtv_poll_failed", title: "WTV недоступен", component: "wtv", context: `channel=${source.login}`, error });
+        }
+      },
+    } };
+    wtvSources.set(source.login, current);
+  }
+  pollRoster.update([...wtvSources.values()].map(({ task }) => task));
+}
+
+updateWtvSources(wtvChannels.map(login => ({ login })));
+
+export function wtvCollectionApplied(source: CollectionSource): boolean {
+  const current = wtvSources.get(source.login);
+  return !!current && unchangedSource(current.source, source) && current.applied;
 }
 
 export function updateTwitchSourcesForSessionCleanup(logins: string[]): void {
@@ -89,41 +135,35 @@ export function updateTwitchSourcesForSessionCleanup(logins: string[]): void {
 }
 
 export async function pollWtvStreams(signal?: AbortSignal): Promise<void> {
-  const tasks = Array.from(recentMessageIdsByChannel, ([channel, recentMessageIds]) => ({
-    code: "wtv_task_failed", title: "Не удалось проверить WTV-стримы", component: "wtv",
-    run: async () => {
-      try {
-        await pollWtvChannel(channel, recentMessageIds, signal);
-      } catch (error) {
-        if (signal?.aborted) return;
-        logServiceAlert({ code: "wtv_poll_failed", title: "WTV недоступен", component: "wtv", context: `channel=${channel}`, error });
-      }
-    },
-  }));
   const cleanup = [{ code: "wtv_task_failed", title: "Не удалось очистить завершённые сессии", component: "database", run: cleanupUnconfiguredSessions }];
-  const channels = runPolls(tasks, maxConcurrentChannelPolls, signal);
-  if (!signal) await channels;
-  await Promise.all([channels, runPolls(cleanup, 1, signal)]);
+  if (!signal) await runPolls(pollRoster.tasks, maxConcurrentChannelPolls);
+  await Promise.all([
+    signal ? runChangingPolls(pollRoster, maxConcurrentChannelPolls, signal) : Promise.resolve(),
+    runPolls(cleanup, 1, signal),
+  ]);
 }
 
 function configuredWtvAccounts(): Prisma.StreamerWhereInput {
-  const channels = [...recentMessageIdsByChannel.keys()];
-  const ids = [...new Set([...channels.filter(isUuid), ...resolvedChannelIds.values()])].map(id => `wtv:${id}`);
+  const channels = [...wtvSources.keys()];
+  const ids = [...new Set([...channels.filter(isUuid), ...channels.flatMap(login => resolvedChannelIds.get(login) ?? []),
+    ...Array.from(wtvSources.values(), ({ source }) => source.externalId?.slice(4)).filter((id): id is string => !!id)])].map(id => `wtv:${id}`);
   return { platform: "wtv", OR: [{ login: { in: channels } }, { twitchUserId: { in: ids } }] };
 }
 
-function eventWindowMessages(): Prisma.WtvPendingMessageWhereInput {
-  return { OR: eventWtvWindows.map(window => ({
+function eventWindowMessages(): Prisma.WtvPendingMessageWhereInput[] {
+  return eventWtvWindows.map(window => ({
     postedAt: { gte: window.startsAt, ...(window.endsAt ? { lt: window.endsAt } : {}) },
     session: { streamer: { platform: "wtv", twitchUserId: window.externalId } },
-  })) };
+  }));
 }
+
+const managedWtvMessages = { session: { streamer: { platform: "wtv" as const, platformCollection: { isNot: null } } } };
 
 /** Accepted retry payloads remain valid after their source collector or session is retired. */
 export async function processRetiredWtvMessages(signal?: AbortSignal): Promise<void> {
   const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
   const messages = await prisma.wtvPendingMessage.findMany({
-    where: { ...eventWindowMessages(), session: { OR: [
+    where: { OR: [managedWtvMessages, ...eventWindowMessages()], session: { OR: [
       { status: "ended" }, { streamer: { NOT: configuredWtvAccounts() } },
     ] } },
     include: { session: { include: { streamer: true } } },
@@ -139,17 +179,21 @@ export async function processRetiredWtvMessages(signal?: AbortSignal): Promise<v
   }
 }
 
-async function pollWtvChannel(configuredChannel: string, recentMessageIds: Map<string, string>, signal?: AbortSignal): Promise<void> {
+async function pollWtvChannel(source: CollectionSource, recentMessageIds: Map<string, string>, signal?: AbortSignal): Promise<void> {
+  const configuredChannel = source.login;
   const timeout = AbortSignal.timeout(15_000);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const startedAt = Date.now();
   try {
-    const profile = await fetchWtvProfile(configuredChannel, deadline);
+    const profile = source.externalId ? { profile: { userId: source.externalId.slice(4), nickname: source.login } }
+      : await fetchWtvProfile(configuredChannel, deadline);
+    if (signal?.aborted) return;
     const login = profile.profile.nickname.toLowerCase();
     const channelId = profile.profile.userId;
     resolvedChannelIds.set(configuredChannel, channelId);
+    if (disabledWtvIds.has(`wtv:${channelId}`)) return;
     await withChannelPoll(channelId, "poll", async () => {
-      const pageSize = await pollResolvedChannel(login, channelId, recentMessageIds, deadline);
+      const pageSize = await pollResolvedChannel(login, channelId, recentMessageIds, deadline, source.startsAt);
       if (!signal?.aborted) await expireChannelGrace(channelId, Date.now());
       console.log(`[wtv] poll channel=${login} live=${pageSize !== null}${pageSize === null ? "" : ` messages=${pageSize}/${wtvMessagePageSize}`}`);
     });
@@ -174,7 +218,7 @@ async function expireAfterFailedPoll(channel: string) {
   // A failed nickname lookup must let the UUID (and vice versa) observe a
   // reconnect. Expire only grace periods that elapsed before every failed poll began.
   let checkedAt = Infinity;
-  for (const alias of recentMessageIdsByChannel.keys()) {
+  for (const alias of wtvSources.keys()) {
     if (alias !== channel && alias !== channelId && alias !== stored.login && resolvedChannelIds.get(alias) !== channelId) continue;
     const failedAt = failedPolls.get(alias);
     if (failedAt === undefined) return;
@@ -196,8 +240,10 @@ async function withChannelPoll(channelId: string, kind: "poll" | "expiry", run: 
   }
 }
 
-async function pollResolvedChannel(login: string, channelId: string, recentMessageIds: Map<string, string>, deadline: AbortSignal): Promise<number | null> {
+async function pollResolvedChannel(login: string, channelId: string, recentMessageIds: Map<string, string>, deadline: AbortSignal, startsAt?: Date): Promise<number | null> {
   const channel = (await fetchWtvChannel(channelId, deadline)).channel;
+  if (deadline.aborted) return null;
+  if (channel.channelId !== channelId) throw new Error("w.tv channel identity mismatch");
   const liveStream = channel.liveStream && channel.liveStream.state === "started" && channel.liveStream.playbackUrl ? channel.liveStream : null;
 
   if (!channel.live || !liveStream) {
@@ -216,13 +262,13 @@ async function pollResolvedChannel(login: string, channelId: string, recentMessa
     return null;
   }
 
-  const session = await upsertLiveStreamer(channel, liveStream);
+  const streamerLogin = startsAt ? login : channel.name.toLowerCase();
+  const session = await upsertLiveStreamer(channel, liveStream, streamerLogin);
   const pending = await pendingMessages({ sessionId: session.id });
-  return ingestRecentMessages(login, channelId, session, recentMessageIds, pending, deadline);
+  return ingestRecentMessages(streamerLogin, channelId, session, recentMessageIds, pending, deadline, startsAt);
 }
 
-async function upsertLiveStreamer(channel: WtvChannel, stream: WtvStream) {
-  const login = channel.name.toLowerCase();
+async function upsertLiveStreamer(channel: WtvChannel, stream: WtvStream, login: string) {
   const startedAt = parseDate(stream.startedAt);
   const wtvStreamId = `wtv:${stream.streamId}`;
   const streamer = await prisma.streamer.upsert({
@@ -281,7 +327,7 @@ async function upsertLiveStreamer(channel: WtvChannel, stream: WtvStream) {
   return { id: session.id, startedAt };
 }
 
-async function ingestRecentMessages(login: string, channelId: string, session: { id: string; startedAt: Date }, recentMessageIds: Map<string, string>, pending: WtvPendingMessage[], deadline: AbortSignal): Promise<number> {
+async function ingestRecentMessages(login: string, channelId: string, session: { id: string; startedAt: Date }, recentMessageIds: Map<string, string>, pending: WtvPendingMessage[], deadline: AbortSignal, startsAt?: Date): Promise<number> {
   let body: WtvMessagesResponse;
   try {
     body = await fetchWtvMessages(channelId, deadline);
@@ -290,6 +336,7 @@ async function ingestRecentMessages(login: string, channelId: string, session: {
     throw error;
   }
 
+  if (startsAt) body.messages = body.messages.filter(message => new Date(message.createdAt) >= startsAt);
   // The API can edit a message without changing its ID. Only identical page entries are cached.
   const scopedIds = await scopeWtvMessageIds(`wtv:${channelId}`, body.messages.map(message => message.messageId));
   const page = body.messages.map((message, index) => ({
@@ -460,7 +507,7 @@ async function fetchWtvProfile(channel: string, deadline: AbortSignal): Promise<
     const response = await fetchWtvChannel(channel, deadline);
     return { profile: { userId: response.channel.channelId, nickname: response.channel.name } };
   }
-  return fetchWtvJson<WtvProfileResponse>(`${profileApiUrl}/profiles/by-nickname/${encodeURIComponent(channel)}`, channel, deadline);
+  return fetchWtvProfileByNickname(channel, deadline);
 }
 
 async function fetchWtvChannel(channelId: string, deadline: AbortSignal): Promise<WtvChannelResponse> {
@@ -469,31 +516,6 @@ async function fetchWtvChannel(channelId: string, deadline: AbortSignal): Promis
 
 async function fetchWtvMessages(channelId: string, deadline: AbortSignal): Promise<WtvMessagesResponse> {
   return fetchWtvJson<WtvMessagesResponse>(`${chatApiUrl}/chats/${encodeURIComponent(channelId)}/messages`, channelId, deadline, { limit: String(wtvMessagePageSize) });
-}
-
-async function fetchWtvJson<T>(url: string, refererChannel: string, deadline: AbortSignal, query: Record<string, string> = {}): Promise<T> {
-  const requestUrl = new URL(url);
-  for (const [key, value] of Object.entries({ user_lang: "en", platform: "web", ...query })) {
-    requestUrl.searchParams.set(key, value);
-  }
-
-  const response = await fetch(requestUrl, {
-    signal: deadline,
-    headers: {
-      accept: "application/json",
-      "accept-language": "en-US,en;q=0.9",
-      origin: "https://w.tv",
-      referer: `https://w.tv/${refererChannel}/`,
-      "user-agent": wtvUserAgent,
-    },
-  });
-
-  if (!response.ok) {
-    const action = response.headers.get("x-amzn-waf-action");
-    throw new Error(`w.tv API failed: ${response.status}${action ? ` waf=${action}` : ""} body=${await response.text()}`);
-  }
-
-  return (await response.json()) as T;
 }
 
 async function expireChannelGrace(channelId: string, checkedAt: number): Promise<void> {
@@ -511,11 +533,11 @@ async function cleanupUnconfiguredSessions(): Promise<void> {
       { platform: "twitch", login: { in: configuredTwitchChannels } },
     ] } } }, data: { status: "ended" },
   });
-  // Preserve accepted event-window messages even when their source remains configured.
+  // Keep the accepted messages and redirect rows for retired managed sessions until their retries drain.
   const retained = eventWtvWindows.length ? await prisma.wtvPendingMessage.findMany({
-    where: eventWindowMessages(), select: { sessionId: true, messageId: true },
+    where: { OR: eventWindowMessages() }, select: { sessionId: true, messageId: true },
   }) : [];
-  const ended = { session: { status: "ended" as const }, ...(retained.length ? { NOT: { OR: retained } } : {}) };
+  const ended = { session: { status: "ended" as const }, NOT: { OR: [managedWtvMessages, ...retained] } };
   await prisma.wtvPendingMessage.deleteMany({ where: ended });
   await prisma.wtvRedirect.deleteMany({ where: ended });
 }

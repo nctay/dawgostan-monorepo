@@ -72,6 +72,7 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await prisma.topicDelivery.deleteMany();
     await prisma.topicDeliveryGroup.deleteMany();
     await prisma.archiveEvent.deleteMany();
+    await prisma.archiveChannel.deleteMany();
     await prisma.blockedMedia.deleteMany();
     await prisma.streamer.deleteMany();
     await prisma.asset.deleteMany();
@@ -109,6 +110,35 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     for (let i = 0; i < 10; i++) { await processTopicDeliveries(); vi.setSystemTime(Date.now() + 1101); }
   }
+  it("routes new posts once per managed channel and drains only posts within a finished window", async () => {
+    const before = await post({ at: new Date(+startsAt - 1) });
+    const media = await post({ at: startsAt });
+    await post({ at: new Date(+startsAt + 1), assetId: media.assetId! });
+    await post({ login: "nctay", externalId: "999" });
+    const { prisma } = await import("../prisma.js");
+    const account = await prisma.streamer.findFirstOrThrow({ where: { login: "alice" } });
+    for (const chatId of ["-100701", "-100702"]) {
+      await prisma.archiveChannel.create({ data: { chatId, title: chatId, status: "active",
+        sources: { create: { streamerId: account.id, startsAt } } } });
+    }
+    const { processArchiveChannelRouting } = await import("./event-routing.js");
+    await processArchiveChannelRouting(); await deliver();
+    expect(requests.map(request => request.chat_id)).toEqual(["-100701", "-100702"]);
+    expect(await prisma.topicDelivery.findMany({ select: { chatPostId: true, messageThreadId: true } }))
+      .toEqual(Array(2).fill({ chatPostId: media.id, messageThreadId: 0 }));
+    expect(await prisma.topicDelivery.count({ where: { assetId: before.assetId! } })).toBe(0);
+
+    await prisma.archiveChannelSource.updateMany({ where: { chatId: "-100701" }, data: { endsAt } });
+    const lateCompletion = await post({ at: new Date(+endsAt - 1) });
+    const afterFinish = await post({ at: endsAt });
+    await processArchiveChannelRouting(); await deliver();
+    expect((await prisma.topicDelivery.findMany({ where: { assetId: lateCompletion.assetId! } })).map(row => row.chatId).sort())
+      .toEqual(["-100701", "-100702"]);
+    expect((await prisma.topicDelivery.findMany({ where: { assetId: afterFinish.assetId! } })).map(row => row.chatId)).toEqual(["-100702"]);
+    const requestCount = requests.length;
+    await processArchiveChannelRouting(); await deliver();
+    expect(requests).toHaveLength(requestCount);
+  });
   it("routes two platforms into one participant topic and the same stored asset into another topic once across restart", async () => {
     await event();
     const alice = await post();
@@ -380,6 +410,34 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await (await import("./event-routing.js")).processEventRouting(); await deliver();
     expect(requests.map(request => request.message_thread_id)).toEqual([22]);
     expect(requests[0]!.caption).toMatch(/#user_pending_viewer: accepted$/);
+    expect(await prisma.wtvPendingMessage.count()).toBe(0);
+  });
+
+  it("drains accepted w.tv media after an admin disables its source and the worker reloads", async () => {
+    const source = await post({ platform: "wtv", externalId: "wtv:789", login: "bob" });
+    const { prisma } = await import("../prisma.js");
+    const account = await prisma.streamer.findFirstOrThrow({ where: { platform: "wtv", login: "bob" } });
+    await prisma.streamSession.update({ where: { id: source.streamSessionId }, data: { status: "live", endedAt: null } });
+    await prisma.wtvPendingMessage.create({ data: { sessionId: source.streamSessionId, messageId: "wtv:789:managed",
+      sourceUrls: [source.normalizedUrl], authorName: "viewer", messageText: source.normalizedUrl, postedAt: source.postedAt } });
+    await prisma.chatPost.delete({ where: { id: source.id } });
+    const requestedAt = new Date();
+    await prisma.platformCollectionSetting.create({ data: { streamerId: account.id, enabled: false, requestedAt } });
+    const { platformCollectionPlan } = await import("./platform-collection.js");
+    const plan = await platformCollectionPlan({ kick: [], wtv: ["bob"] }, []);
+    expect(plan.sources.wtv).toEqual([]);
+    expect(plan.disabled.wtv).toEqual(["wtv:789"]);
+    await plan.markApplied({ kick: () => false, wtv: () => false });
+    expect(await prisma.platformCollectionSetting.findUnique({ where: { streamerId: account.id } })).toMatchObject({ status: "applied" });
+    expect(await prisma.streamSession.findUnique({ where: { id: source.streamSessionId } })).toMatchObject({ status: "ended" });
+
+    const restored = await platformCollectionPlan({ kick: [], wtv: ["bob"] }, []);
+    const wtv = await import("./wtv.js");
+    wtv.configureWtvSources({ twitch: [], wtv: restored.sources.wtv });
+    await wtv.pollWtvStreams();
+    expect(await prisma.wtvPendingMessage.count()).toBe(1);
+    await wtv.processRetiredWtvMessages();
+    expect(await prisma.chatPost.count({ where: { streamSessionId: source.streamSessionId, rawTwitchMessageId: "wtv:789:managed" } })).toBe(1);
     expect(await prisma.wtvPendingMessage.count()).toBe(0);
   });
 

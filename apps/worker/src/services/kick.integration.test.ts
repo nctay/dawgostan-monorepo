@@ -40,9 +40,9 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   };
-  const start = () => {
+  const start = (roster?: import("./kick.js").KickRoster) => {
     controller = new AbortController();
-    running = run(controller.signal, { channels: requestedChannels,
+    running = run(controller.signal, { channels: requestedChannels, roster,
       openSocket: (_url, options) => new WebSocket(address, options),
       fetch: async (input, init) => {
         const url = new URL(String(input));
@@ -291,6 +291,41 @@ describe.skipIf(!databaseUrl)("Kick REST/WebSocket capture on PostgreSQL", () =>
       await db.$executeRawUnsafe(`DROP FUNCTION kick_fixture_reject()`);
     }
     await until(async () => await db.chatPost.count({ where: { rawTwitchMessageId: "kick:101:db-failure" } }) === 1);
+  });
+
+  it("updates managed feeds on one socket and keeps collecting the remaining channel", async () => {
+    const { KickRoster } = await import("./kick.js");
+    const first = { login, externalId: "kick:101", startsAt: new Date() };
+    const second = { login: `${login}_2`, externalId: "kick:102", startsAt: new Date() };
+    requestedChannels = [first.login, second.login];
+    const roster = new KickRoster([first]);
+    connectAck = { ping: 0 };
+    start(roster);
+    await until(() => roster.isApplied(first));
+    const before = frame("before-roster", `https://example.com/${login}-before.jpg`);
+    publish(received.at(-1)!, before);
+    await until(async () => await db.kickChatInbox.count({ where: { messageId: "before-roster" } }) === 1);
+    const caughtUp = frame("between-rosters", `https://example.com/${login}-gap.jpg`);
+    requestHook = url => url.pathname === "/api/v2/channels/101/messages"
+      ? Response.json({ data: { messages: [before, caughtUp], cursor: null } }) : undefined;
+
+    roster.update([first, second], []);
+    await until(() => roster.isApplied(first) && roster.isApplied(second));
+    expect(await db.kickChatInbox.count({ where: { messageId: "between-rosters" } })).toBe(1);
+    expect(received.filter(socket => socket.readyState === WebSocket.OPEN)).toHaveLength(1);
+    publish(received.at(-1)!, frame("second-active", `https://example.com/${login}-second.jpg`), false, "chatrooms.302.v2");
+    await until(async () => await db.kickChatInbox.count({ where: { messageId: "second-active" } }) === 1);
+
+    const oldSocket = received.at(-1)!;
+    roster.update([first], ["kick:102"]);
+    await until(() => received.at(-1) !== oldSocket && roster.isApplied(first) && !roster.isApplied(second));
+    const socket = received.at(-1)!;
+    publish(socket, frame("ignored-after-stop", `https://example.com/${login}-ignore.jpg`), false, "chatrooms.302.v2");
+    publish(socket, frame("retained-after-stop", `https://example.com/${login}-after.jpg`));
+    await until(async () => await db.kickChatInbox.count({ where: { messageId: "retained-after-stop" } }) === 1);
+    expect(await db.kickChatInbox.count({ where: { messageId: "ignored-after-stop" } })).toBe(0);
+    expect(await db.kickChatInbox.count({ where: { messageId: "second-active" } })).toBe(1);
+    expect(received.filter(socket => socket.readyState === WebSocket.OPEN)).toHaveLength(1);
   });
 
   it("uses one socket for four feeds, renews tokens, answers negotiated pings and recovers silent/unsubscribed sockets", async () => {

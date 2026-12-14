@@ -3,7 +3,7 @@ import { eventAccountWindow, eventRosterSchema } from "./archive-event-config.js
 type Sources = { twitch: string[]; wtv: string[]; kick: string[] };
 type SourceEvent = { startsAt: Date | null; endsAt: Date | null; roster: unknown };
 
-function activeAccounts(events: SourceEvent[], now: Date) {
+export function activeAccounts(events: SourceEvent[], now: Date) {
   return events.flatMap(event => {
     if (!event.startsAt || event.startsAt > now || (event.endsAt && event.endsAt <= now)) return [];
     return eventRosterSchema.parse(event.roster).flatMap(person => person.accounts.filter(account =>
