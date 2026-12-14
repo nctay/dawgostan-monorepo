@@ -104,6 +104,9 @@ importers:
       node-fetch:
         specifier: 2.7.0
         version: 2.7.0
+      zod:
+        specifier: ^3.25.67
+        version: 3.25.76
     devDependencies:
       '@types/node-fetch':
         specifier: ^2.6.13

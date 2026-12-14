@@ -2,26 +2,56 @@ import { randomUUID } from "node:crypto";
 import WebSocket, { type ClientOptions } from "ws";
 import { prisma } from "../prisma.js";
 import { kickChannels } from "../env.js";
-import { KickApi, KickError, kickDelay, kickLog, kickMessageSchema } from "./kick-api.js";
+import { KickApi, KickError, kickDelay, kickLog, kickMessageSchema } from "@dawgostan/core/kick-api";
 import { KickCapture } from "./kick-capture.js";
+import type { CollectionSource } from "./platform-collection.js";
 import { processKickInbox } from "./kick-inbox.js";
 export { processKickInbox } from "./kick-inbox.js";
 
 type Timing = { flushMs: number; pollMs: number; reconnectMs: number; commandTimeoutMs: number; statusMaxAgeMs: number };
-type CollectorOptions = { channels?: string[]; fetch?: typeof fetch;
+type CollectorOptions = { channels?: string[]; fetch?: typeof fetch; roster?: KickRoster;
   openSocket?: (url: string, options: ClientOptions) => WebSocket; timing?: Partial<Timing> };
 const defaults: Timing = { flushMs: 100, pollMs: 30_000, reconnectMs: 1000, commandTimeoutMs: 10_000, statusMaxAgeMs: 120_000 };
+
+export class KickRoster {
+  constructor(public sources: CollectionSource[], public disabled: string[] = []) {}
+  onChange?: () => void;
+  isApplied: (source: CollectionSource) => boolean = () => false;
+
+  update(sources: CollectionSource[], disabled: string[]) {
+    this.sources = sources;
+    this.disabled = disabled;
+    this.onChange?.();
+  }
+}
 
 // One collector owns one multiplexed socket. Its callback only validates, filters and enqueues.
 export async function runKickCollector(signal: AbortSignal, options: CollectorOptions = {}): Promise<void> {
   const captureStartedAt = new Date();
-  const channels = [...new Set(options.channels ?? kickChannels)];
-  if (!channels.length || signal.aborted) return;
+  const { roster } = options;
+  const channels = roster?.sources ?? [...new Set(options.channels ?? kickChannels)].map(login => ({ login }));
+  if ((!channels.length && !roster) || signal.aborted) return;
   const timing = { ...defaults, ...options.timing };
   const api = new KickApi(options.fetch ?? fetch, signal);
   let socket: WebSocket | undefined;
   const interrupt = () => { socket?.terminate(); };
-  const capture = new KickCapture(channels, api, timing.statusMaxAgeMs, interrupt, captureStartedAt);
+  let rosterChange = new AbortController();
+  let topologyChange = new AbortController();
+  const capture = new KickCapture(channels, api, timing.statusMaxAgeMs, () => {
+    freeze();
+    interrupt();
+    topologyChange.abort();
+    topologyChange = new AbortController();
+  }, captureStartedAt);
+  if (roster) {
+    capture.setSources(roster.sources, roster.disabled);
+    roster.isApplied = source => capture.applied(source);
+    roster.onChange = () => {
+      if (!capture.setSources(roster.sources, roster.disabled)) return;
+      rosterChange.abort();
+      rosterChange = new AbortController();
+    };
+  }
   kickLog("capture_started", undefined, { captureFrom: captureStartedAt.toISOString() });
   const freeze = () => { for (const state of capture.states.values()) state.catchingUp = true; };
   const stop = () => { freeze(); interrupt(); };
@@ -29,19 +59,24 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
 
   async function repeat(task: () => Promise<void>, interval: number, event: string) {
     while (!signal.aborted) {
+      const wake = event === "status_database_failed" ? AbortSignal.any([signal, rosterChange.signal]) : signal;
       try { await task(); } catch { if (!signal.aborted) kickLog(event); }
-      await kickDelay(interval, signal);
+      await kickDelay(interval, wake);
     }
   }
   async function connectionLoop() {
     let failures = 0;
     while (!signal.aborted) {
       const startedAt = Date.now();
+      const generation = topologyChange.signal;
       try {
         freeze();
         await capture.flush();
         const states = [...capture.states.values()].filter(state => Date.now() - state.checkedAt <= timing.statusMaxAgeMs);
-        if (!states.length) { await kickDelay(timing.reconnectMs, signal); continue; }
+        if (!states.length) {
+          await kickDelay(roster && !roster.sources.length ? timing.pollMs : timing.reconnectMs, AbortSignal.any([signal, generation]));
+          continue;
+        }
         // Snapshot BEFORE opening subscriptions/live writes; live frames must never hide an unread gap.
         const rows = await prisma.kickCaptureChannel.findMany({ where: { channelId: { in: states.map(state => state.channel.id) } } });
         const watermarks = new Map(rows.map(row => [row.channelId, row]));
@@ -51,6 +86,7 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
         const url = await api.descriptor(clientId);
         const auth = await api.token(clientId);
         if (signal.aborted) break;
+        if (generation.aborted) continue;
         socket = (options.openSocket ?? ((url, opts) => new WebSocket(url, opts)))(url,
           { origin: "https://kick.com", handshakeTimeout: timing.commandTimeoutMs, maxPayload: 2 * 1024 * 1024 });
         const currentSocket = socket;
@@ -192,10 +228,11 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
         if (!signal.aborted) kickLog("connection_failed", undefined, { code: error instanceof KickError ? error.code : "capture_database_failed" });
       }
       if (signal.aborted) break;
+      if (generation.aborted) { failures = 0; continue; }
       if (Date.now() - startedAt > 60_000) failures = 0;
       const delay = Math.min(30_000, timing.reconnectMs * 2 ** Math.min(failures++, 5));
       kickLog("reconnecting", undefined, { delayMs: delay });
-      await kickDelay(delay + Math.floor(Math.random() * delay * 0.2), signal);
+      await kickDelay(delay + Math.floor(Math.random() * delay * 0.2), AbortSignal.any([signal, generation]));
     }
   }
   try {
@@ -204,9 +241,13 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
       connectionLoop(),
       repeat(() => capture.poll(signal), timing.pollMs, "status_database_failed"),
       repeat(async () => { try { await capture.flush(); } catch { freeze(); interrupt(); await kickDelay(timing.reconnectMs, signal); throw new KickError("capture_failed"); } }, timing.flushMs, "capture_failed"),
-      repeat(() => processKickInbox(signal), timing.flushMs, "inbox_failed"),
+      ...(roster ? [] : [repeat(() => processKickInbox(signal), timing.flushMs, "inbox_failed")]),
     ]);
   } finally {
+    if (roster) {
+      roster.onChange = undefined;
+      roster.isApplied = () => false;
+    }
     signal.removeEventListener("abort", stop);
     stop();
     try { await capture.flush(); } catch { kickLog("shutdown_capture_failed"); }

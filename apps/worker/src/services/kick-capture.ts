@@ -1,11 +1,12 @@
 import { extractUrls } from "@dawgostan/core";
+import { KickApi, KickError, kickLog, type KickChannel, type KickMessage } from "@dawgostan/core/kick-api";
 import { prisma } from "../prisma.js";
 import { isIgnoredChatAuthor, isIgnoredChatCommand, stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { isSupportedMediaCandidateUrl } from "./redirect-resolver.js";
 import { offlineGraceMs } from "./stream-grace.js";
-import { KickApi, KickError, kickLog, type KickChannel, type KickMessage } from "./kick-api.js";
+import { unchangedSource, type CollectionSource } from "./platform-collection.js";
 
-type ChannelState = { channel: KickChannel; checkedAt: number; catchingUp: boolean };
+type ChannelState = { source: CollectionSource; channel: KickChannel; checkedAt: number; catchingUp: boolean; startsAt: Date };
 type Candidate = { channelId: string; message: KickMessage };
 const maxMemoryCandidates = 256;
 const maxPendingCandidates = 10_000;
@@ -16,24 +17,63 @@ export class KickCapture {
   private readonly candidates = new Map<string, Candidate>();
   private readonly latest = new Map<string, KickMessage>();
   private flushing?: Promise<void>;
-  constructor(private readonly channels: string[], private readonly api: KickApi, private readonly statusMaxAgeMs: number,
-    private readonly recover: () => void, private readonly captureStartedAt: Date) {}
+  private sources = new Map<string, CollectionSource>();
+  private disabledIds = new Set<string>();
+  private needsRebind = false;
+
+  constructor(channels: CollectionSource[], private readonly api: KickApi, private readonly statusMaxAgeMs: number,
+    private readonly recover: () => void, private readonly captureStartedAt: Date) {
+    this.setSources(channels);
+  }
+
+  setSources(channels: CollectionSource[], disabledIds: Iterable<string> = []): boolean {
+    const next = new Map(channels.map(source => [source.login, source]));
+    const disabled = new Set(disabledIds);
+    const changed = next.size !== this.sources.size || [...next.values()].some(source => {
+      const previous = this.sources.get(source.login);
+      return !previous || !unchangedSource(source, previous);
+    }) || disabled.size !== this.disabledIds.size || [...disabled].some(id => !this.disabledIds.has(id));
+    if (!changed) return false;
+    for (const [login, source] of next) {
+      const previous = this.sources.get(login);
+      if (previous && unchangedSource(source, previous)) next.set(login, previous);
+    }
+    for (const [login, state] of this.states) {
+      if (next.get(login) === state.source && !disabled.has(`kick:${state.channel.id}`)) continue;
+      this.states.delete(login);
+      this.needsRebind = true;
+      this.latest.delete(state.channel.id);
+    }
+    this.sources = next;
+    this.disabledIds = disabled;
+    return true;
+  }
+
+  applied(source: CollectionSource): boolean {
+    const state = this.states.get(source.login);
+    return !!state && unchangedSource(state.source, source) && !state.catchingUp && Date.now() - state.checkedAt <= this.statusMaxAgeMs;
+  }
 
   async poll(signal: AbortSignal): Promise<void> {
-    await Promise.all(this.channels.map(async login => {
+    if (signal.aborted) return;
+    await Promise.all([...this.sources.values()].map(async source => {
+      const { login } = source;
       const previous = this.states.get(login);
       try {
         const channel = await this.api.channel(login);
-        if (signal.aborted) return;
+        if (signal.aborted || this.sources.get(login) !== source || this.disabledIds.has(`kick:${channel.id}`)) return;
+        if (source.externalId && source.externalId !== `kick:${channel.id}`) throw new KickError("channel_identity_mismatch");
         const observedAt = new Date();
-        await this.syncStatus(channel, observedAt);
+        await this.syncStatus(channel, observedAt, source.externalId ? source.login : channel.login);
+        if (signal.aborted || this.sources.get(login) !== source || this.disabledIds.has(`kick:${channel.id}`)) return;
         const changed = !previous || previous.channel.chatroomId !== channel.chatroomId || previous.channel.id !== channel.id;
         const wasStale = previous && Date.now() - previous.checkedAt > this.statusMaxAgeMs;
-        const next = { channel, checkedAt: +observedAt, catchingUp: changed || Boolean(wasStale) || (previous?.catchingUp ?? false) };
+        const startsAt = source.startsAt && source.startsAt > this.captureStartedAt ? source.startsAt : this.captureStartedAt;
+        const next = { source, channel, startsAt, checkedAt: +observedAt, catchingUp: changed || Boolean(wasStale) || (previous?.catchingUp ?? false) };
         this.states.set(login, previous && !changed ? Object.assign(previous, next) : next);
-        if (changed || wasStale) this.recover();
+        if (changed || wasStale) this.needsRebind = true;
       } catch (error) {
-        if (signal.aborted) return;
+        if (signal.aborted || this.sources.get(login) !== source) return;
         kickLog("status_failed", login, { code: error instanceof KickError ? error.code : "status_database_failed" });
         await prisma.streamer.updateMany({ where: { platform: "kick", ...(previous ? { twitchUserId: `kick:${previous.channel.id}` } : { login }) },
           data: { lastStatus: "unknown" } });
@@ -49,19 +89,24 @@ export class KickCapture {
         }
       }
     }).map(task => task.catch(() => kickLog("status_database_failed"))));
-    await prisma.streamSession.updateMany({ where: { streamer: { platform: "kick", login: { in: this.channels } }, status: "live",
+    if (this.needsRebind) {
+      this.needsRebind = false;
+      this.recover();
+    }
+    if (!this.sources.size || signal.aborted) return;
+    await prisma.streamSession.updateMany({ where: { streamer: { platform: "kick", login: { in: [...this.sources.keys()] } }, status: "live",
       endedAt: { lte: new Date(Date.now() - offlineGraceMs) } }, data: { status: "ended" } });
   }
 
-  private async syncStatus(channel: KickChannel, now: Date): Promise<void> {
+  private async syncStatus(channel: KickChannel, now: Date, login: string): Promise<void> {
     await prisma.$transaction(async tx => {
       const old = await tx.streamer.findUnique({ where: { platform_twitchUserId: { platform: "kick", twitchUserId: `kick:${channel.id}` } } });
       const streamer = await tx.streamer.upsert({ where: { platform_twitchUserId: { platform: "kick", twitchUserId: `kick:${channel.id}` } },
-        create: { platform: "kick", twitchUserId: `kick:${channel.id}`, login: channel.login, displayName: channel.login,
+        create: { platform: "kick", twitchUserId: `kick:${channel.id}`, login, displayName: channel.login,
           lastStatus: channel.live ? "online" : "offline", lastCheckedAt: now },
-        update: { login: channel.login, displayName: channel.login, lastStatus: channel.live ? "online" : "offline", lastCheckedAt: now } });
-      await tx.kickCaptureChannel.upsert({ where: { channelId: channel.id }, create: { channelId: channel.id, login: channel.login, chatroomId: channel.chatroomId },
-        update: { login: channel.login, chatroomId: channel.chatroomId } });
+        update: { login, displayName: channel.login, lastStatus: channel.live ? "online" : "offline", lastCheckedAt: now } });
+      await tx.kickCaptureChannel.upsert({ where: { channelId: channel.id }, create: { channelId: channel.id, login, chatroomId: channel.chatroomId },
+        update: { login, chatroomId: channel.chatroomId } });
       const active = await tx.streamSession.findFirst({ where: { streamerId: streamer.id, status: "live" }, orderBy: { startedAt: "desc" } });
       if (!channel.live) {
         // On restart an old online observation cannot grant a fresh 30-minute grace.
@@ -83,7 +128,7 @@ export class KickCapture {
   }
 
   enqueue(state: ChannelState, message: KickMessage, history = false): boolean {
-    if (+message.created_at < +this.captureStartedAt) return true;
+    if (this.states.get(state.source.login) !== state || +message.created_at < +state.startsAt) return true;
     if (Date.now() - state.checkedAt > this.statusMaxAgeMs) return true;
     if (+message.created_at > Date.now() + 60_000) throw new KickError("future_message");
     const candidate = !isIgnoredChatAuthor(message.sender.username) && !isIgnoredChatCommand(message.content) &&
@@ -142,8 +187,8 @@ export class KickCapture {
 
   async catchup(state: ChannelState, watermark: { lastMessageId: string | null; lastMessageAt: Date | null }, signal: AbortSignal, historyApi = this.api): Promise<void> {
     // A previous process watermark must not opt a cold start into historical recovery.
-    if (!watermark.lastMessageAt || +watermark.lastMessageAt < +this.captureStartedAt) {
-      watermark = { lastMessageId: null, lastMessageAt: this.captureStartedAt };
+    if (!watermark.lastMessageAt || +watermark.lastMessageAt < +state.startsAt) {
+      watermark = { lastMessageId: null, lastMessageAt: state.startsAt };
     }
     let cursor: string | undefined;
     let reached = false;
@@ -172,7 +217,7 @@ export class KickCapture {
     }
     if (signal.aborted) throw new KickError("aborted");
     const gap = watermark.lastMessageId ? !reached : reason !== "time_boundary" && reason !== "exhausted";
-    const details = { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId, captureFrom: this.captureStartedAt.toISOString(), reason };
+    const details = { pages: count, watermarkReached: reached, bootstrap: !watermark.lastMessageId, captureFrom: state.startsAt.toISOString(), reason };
     if (gap) {
       await prisma.kickCaptureChannel.update({ where: { channelId: state.channel.id }, data: { gapCount: { increment: 1 }, lastGapAt: new Date() } });
       kickLog("catchup_gap", state.channel.login, details);

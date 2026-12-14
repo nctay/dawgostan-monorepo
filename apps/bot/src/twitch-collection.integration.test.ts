@@ -5,13 +5,18 @@ import { describe, expect, it, vi } from "vitest";
 
 const databaseUrl = process.env.PUBLIC_BOT_TEST_DATABASE_URL;
 
-describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
+describe.skipIf(!databaseUrl)("admin chat collection", () => {
   it("verifies and confirms one account, rejects outsiders, and reports the worker status", async () => {
     const db = new PrismaClient({ datasourceUrl: databaseUrl! });
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
     const login = `collection_${suffix}`;
     const renamed = `renamed_${suffix}`;
     const externalId = BigInt(`0x${suffix}`).toString();
+    const wtvId = randomUUID();
+    const platforms = [
+      { platform: "kick" as const, domain: "kick.com", twitchUserId: `kick:${externalId}` },
+      { platform: "wtv" as const, domain: "w.tv", twitchUserId: `wtv:${wtvId}` },
+    ];
     const admin = { id: 42, is_bot: false, first_name: "Admin" };
     const chat = { id: 42, type: "private" as const, first_name: "Admin" };
     const signals = ["SIGINT", "SIGTERM"] as const;
@@ -28,6 +33,12 @@ describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
     vi.stubEnv("TWITCH_CLIENT_ID", "client");
     vi.stubEnv("TWITCH_CLIENT_SECRET", "fixture");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).startsWith("https://kick.com/")) {
+        return Response.json({ id: externalId, user_id: "321", slug: renamed, chatroom: { id: "456" }, livestream: null });
+      }
+      if (String(url).startsWith("https://profiles-service.w.tv/")) {
+        return Response.json({ profile: { userId: wtvId, nickname: renamed } });
+      }
       if (new URL(url).pathname === "/oauth2/token") return Response.json({ access_token: "fixture" });
       const requested = new URL(url).searchParams.get("login");
       expect([login, renamed]).toContain(requested);
@@ -87,7 +98,30 @@ describe.skipIf(!databaseUrl)("admin Twitch collection", () => {
       await callback(confirmation());
       expect(await db.twitchCollectionSetting.findUnique({ where: { streamerId: streamer.id } }))
         .toMatchObject({ enabled: false, revision: 2, status: "pending" });
+
+      for (const { platform, domain, twitchUserId } of platforms) {
+        const extraKey = { platform, twitchUserId };
+        await command(`/collect https://${domain}/${renamed}`);
+        const confirm = confirmation();
+        expect(await db.streamer.findUnique({ where: { platform_twitchUserId: extraKey } })).toBeNull();
+        await callback(confirm);
+        const account = await db.streamer.findUniqueOrThrow({ where: { platform_twitchUserId: extraKey } });
+        const setting = { streamerId: account.id };
+        expect(await db.platformCollectionSetting.findUnique({ where: setting })).toMatchObject({ enabled: true, revision: 1 });
+        await db.platformCollectionSetting.update({ where: setting, data: { status: "applied" } });
+        await callback(`collect:platform:${platform}:0`);
+        expect(send.mock.calls.at(-1)?.[1]).toContain(`${renamed} · включён · применено`);
+        await callback(confirmation());
+        await callback(confirmation());
+        expect(await db.platformCollectionSetting.findUnique({ where: setting })).toMatchObject({ enabled: false, revision: 2, status: "pending" });
+      }
     } finally {
+      for (const { platform, twitchUserId } of platforms) {
+        const account = await db.streamer.findUnique({ where: { platform_twitchUserId: { platform, twitchUserId } } });
+        if (!account) continue;
+        await db.adminAuditLog.deleteMany({ where: { entityId: account.id } });
+        await db.streamer.delete({ where: { id: account.id } });
+      }
       const streamer = await db.streamer.findUnique({ where: { platform_twitchUserId: key } });
       if (streamer) {
         await db.adminAuditLog.deleteMany({ where: { entityId: streamer.id } });

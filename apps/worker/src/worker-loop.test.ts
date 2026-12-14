@@ -10,6 +10,7 @@ vi.mock("./prisma.js", () => ({ prisma: {
   $disconnect: fixtures.disconnect, $queryRaw: async () => [],
   archiveEvent: { findMany: async () => [] },
   twitchCollectionSetting: { findMany: async () => [] },
+  platformCollectionSetting: { findMany: async () => [] },
   streamer: { upsert: async () => ({ id: "streamer" }) },
   streamSession: { findFirst: async () => null, create: async () => ({ id: "session" }), updateMany: async () => ({ count: 0 }) },
   chatPost: { findMany: async () => [] },
@@ -19,7 +20,10 @@ vi.mock("./services/twitch.js", () => ({
   pollTwitchStreams: fixtures.twitch, ensureChatConnected: async () => {}, ensureEventSubConnected: vi.fn(), cleanupExpiredChatMessages: async () => 0,
   stopTwitchConnections: fixtures.stopTwitch, setTwitchChannels: fixtures.configureTwitch, twitchLiveStatusWritePending: () => false,
 }));
-vi.mock("./services/kick.js", () => ({ runKickCollector: fixtures.kick, processKickInbox: fixtures.inbox }));
+vi.mock("./services/kick.js", () => ({
+  KickRoster: class { update() {} isApplied() { return false; } },
+  runKickCollector: fixtures.kick, processKickInbox: fixtures.inbox,
+}));
 vi.mock("./services/event-routing.js", () => ({ processEventRouting: fixtures.routing, processArchiveChannelRouting: fixtures.publication }));
 vi.mock("./services/topic-delivery.js", () => ({ processTopicDeliveries: fixtures.topics }));
 vi.mock("./services/public-reposts.js", () => ({ processPublicReposts: vi.fn() }));
@@ -82,7 +86,7 @@ it("picks up a queued download and polls neighbouring channels while Twitch and 
     expect(slowStarts).toEqual([0]);
     expect(fixtures.twitch).toHaveBeenCalledTimes(1);
     expect(fixtures.kick).toHaveBeenCalledOnce();
-    expect(fixtures.kick).toHaveBeenCalledWith(stop.signal, { channels: [] });
+    expect(fixtures.kick).toHaveBeenCalledWith(stop.signal, expect.objectContaining({ channels: [] }));
     expect(fixtures.inbox).toHaveBeenCalledTimes(12);
     expect(fixtures.routing).toHaveBeenCalledTimes(12);
     expect(fixtures.publication).toHaveBeenCalledTimes(3);

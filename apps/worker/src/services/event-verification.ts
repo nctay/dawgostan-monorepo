@@ -2,7 +2,7 @@ import { Bot } from "grammy";
 import { telegramFetch } from "@dawgostan/core/telegram-fetch";
 import { z } from "zod";
 import { env } from "../env.js";
-import { KickApi } from "./kick-api.js";
+import { KickApi } from "@dawgostan/core/kick-api";
 import type { ArchiveEventConfig } from "./archive-event-config.js";
 
 /** Read-only preflight: verify exact account IDs and the existing destination publisher. */

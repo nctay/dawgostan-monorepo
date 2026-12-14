@@ -39,13 +39,15 @@ export async function publicationAccounts() {
   const events = await activeArchiveAccounts();
   const eventIds = new Set(events.map(account => `${account.platform}:${account.externalId}`));
   const accounts = await prisma.streamer.findMany({
-    select: { id: true, login: true, platform: true, twitchUserId: true, twitchCollection: { select: { enabled: true } } },
+    select: { id: true, login: true, platform: true, twitchUserId: true, twitchCollection: { select: { enabled: true } }, platformCollection: { select: { enabled: true } } },
     orderBy: [{ login: "asc" }, { platform: "asc" }],
   });
   return accounts.filter(account => !privateStreamerLogins.has(account.login.toLowerCase())).map(account => ({
     id: account.id, login: account.login, platform: account.platform,
-    collecting: account.twitchCollection?.enabled ??
-      (baseline[account.platform].has(account.login.toLowerCase()) || eventIds.has(`${account.platform}:${account.twitchUserId}`)),
+    collecting: (account.platform === "twitch" ? account.twitchCollection : account.platformCollection)?.enabled ??
+      (baseline[account.platform].has(account.login.toLowerCase()) ||
+        (account.platform === "wtv" && baseline.wtv.has(account.twitchUserId.slice(4))) ||
+        eventIds.has(`${account.platform}:${account.twitchUserId}`)),
   }));
 }
 

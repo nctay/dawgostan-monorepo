@@ -282,7 +282,7 @@ try {
   const signal = telegramSignal(lifecycle.signal);
   await telegramCall("setMyCommands", () => adminBot.api.setMyCommands([
     { command: "start", description: "Меню" },
-    { command: "collect", description: "Управление сбором Twitch" },
+    { command: "collect", description: "Управление сбором Twitch, Kick и w.tv" },
     { command: "publish", description: "Управление публикацией в каналы" },
     { command: "live", description: "Live-стримы" },
     { command: "streams", description: "Последние стримы" },

@@ -413,4 +413,32 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     expect(await prisma.wtvPendingMessage.count()).toBe(0);
   });
 
+  it("drains accepted w.tv media after an admin disables its source and the worker reloads", async () => {
+    const source = await post({ platform: "wtv", externalId: "wtv:789", login: "bob" });
+    const { prisma } = await import("../prisma.js");
+    const account = await prisma.streamer.findFirstOrThrow({ where: { platform: "wtv", login: "bob" } });
+    await prisma.streamSession.update({ where: { id: source.streamSessionId }, data: { status: "live", endedAt: null } });
+    await prisma.wtvPendingMessage.create({ data: { sessionId: source.streamSessionId, messageId: "wtv:789:managed",
+      sourceUrls: [source.normalizedUrl], authorName: "viewer", messageText: source.normalizedUrl, postedAt: source.postedAt } });
+    await prisma.chatPost.delete({ where: { id: source.id } });
+    const requestedAt = new Date();
+    await prisma.platformCollectionSetting.create({ data: { streamerId: account.id, enabled: false, requestedAt } });
+    const { platformCollectionPlan } = await import("./platform-collection.js");
+    const plan = await platformCollectionPlan({ kick: [], wtv: ["bob"] }, []);
+    expect(plan.sources.wtv).toEqual([]);
+    expect(plan.disabled.wtv).toEqual(["wtv:789"]);
+    await plan.markApplied({ kick: () => false, wtv: () => false });
+    expect(await prisma.platformCollectionSetting.findUnique({ where: { streamerId: account.id } })).toMatchObject({ status: "applied" });
+    expect(await prisma.streamSession.findUnique({ where: { id: source.streamSessionId } })).toMatchObject({ status: "ended" });
+
+    const restored = await platformCollectionPlan({ kick: [], wtv: ["bob"] }, []);
+    const wtv = await import("./wtv.js");
+    wtv.configureWtvSources({ twitch: [], wtv: restored.sources.wtv });
+    await wtv.pollWtvStreams();
+    expect(await prisma.wtvPendingMessage.count()).toBe(1);
+    await wtv.processRetiredWtvMessages();
+    expect(await prisma.chatPost.count({ where: { streamSessionId: source.streamSessionId, rawTwitchMessageId: "wtv:789:managed" } })).toBe(1);
+    expect(await prisma.wtvPendingMessage.count()).toBe(0);
+  });
+
 });

@@ -144,6 +144,7 @@ model Streamer {
   chatMessages    TwitchChatMessage[]
   deletedMessages DeletedChatMessage[]
   twitchCollection TwitchCollectionSetting?
+  platformCollection PlatformCollectionSetting?
   publicationWindows ArchiveChannelSource[]
 
   @@unique([platform, twitchUserId])
@@ -166,6 +167,17 @@ model TwitchCollectionSetting {
   streamer    Streamer               @relation(fields: [streamerId], references: [id], onDelete: Cascade)
 
   @@map("twitch_collection_settings")
+}
+
+model PlatformCollectionSetting {
+  streamerId  String                 @id
+  enabled     Boolean
+  revision    Int                    @default(1)
+  status      TwitchCollectionStatus @default(pending)
+  requestedAt DateTime               @default(now())
+  streamer    Streamer               @relation(fields: [streamerId], references: [id], onDelete: Cascade)
+
+  @@map("platform_collection_settings")
 }
 
 model StreamSession {
