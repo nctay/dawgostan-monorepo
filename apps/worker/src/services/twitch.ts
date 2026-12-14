@@ -4,7 +4,7 @@ import { Prisma, type StreamPlatform } from "@prisma/client";
 import { extractUrls, normalizeUrl, toUrl } from "@dawgostan/core";
 import { prisma } from "../prisma.js";
 import { env, privateStreamerLogins } from "../env.js";
-import { isOriginalPublicSource } from "./public-source.js";
+import { mayPublishOriginal } from "./public-source.js";
 import { hasSkipTelegramPublicTag, isIgnoredChatAuthor, isIgnoredChatCommand, stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { prepareWtvMessage, resolveWtvRedirect, scopeWtvMessageIds } from "./wtv-short-links.js";
 import { saveChatMediaPost } from "./chat-media-post.js";
@@ -850,11 +850,15 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
     if (!normalizedUrl) continue;
     console.log(`[chat] media-url author=${input.authorName} url=${rawUrl} normalized=${normalizedUrl}`);
 
+    const source = { streamerId: context.streamerId, streamerLogin: input.streamerLogin, postedAt: input.postedAt,
+      sourcePlatform: input.platform ?? (wtvMessageId ? "wtv" : "twitch") } as const;
+    const deferred = (wtvMessageId || input.platform === "kick") && !privateStreamerLogins.has(input.streamerLogin.toLowerCase())
+      ? await mayPublishOriginal(source) : false;
     const result = await saveChatMediaPost({
       streamSessionId: context.streamSessionId,
       twitchMessageId: input.twitchMessageId ? `${input.twitchMessageId}:${normalizedUrl}` : undefined,
       rawTwitchMessageId: input.twitchMessageId,
-      deferPublicCopy: Boolean((wtvMessageId || input.platform === "kick") && env.TELEGRAM_PUBLIC_CHANNEL_ID && !privateStreamerLogins.has(input.streamerLogin.toLowerCase()) && isOriginalPublicSource(input.streamerLogin, input.platform ?? (wtvMessageId ? "wtv" : "twitch"))),
+      deferPublicCopy: deferred,
       authorTwitchId: input.authorTwitchId,
       authorName: input.authorName,
       messageText: input.messageText,
@@ -867,8 +871,7 @@ export async function ingestChatMessage(input: ChatMessageInput, bufferedContext
       console.log(`[download] reused asset=${result.asset.id} chatPost=${result.postId}`);
       if (wtvMessageId || input.platform === "kick") continue; // The post transaction queued its public copy.
       await publishStoredTelegramMedia(result.asset, {
-        streamerLogin: context.streamerLogin ?? input.streamerLogin,
-        sourcePlatform: input.platform,
+        ...source,
         streamStartedAt: context.startedAt,
         authorName: input.authorName,
         messageText: input.messageText,

@@ -313,6 +313,8 @@ function mediaSource(rawUrl: string): string {
 
 function publicMetadata(job: NonNullable<Awaited<ReturnType<typeof claimDownloadJob>>>) {
   return {
+    streamerId: job.chatPost.streamSession.streamer.id,
+    postedAt: job.chatPost.postedAt,
     streamerLogin: job.chatPost.streamSession.streamer.login,
     sourcePlatform: job.chatPost.streamSession.streamer.platform,
     streamStartedAt: job.chatPost.streamSession.startedAt,

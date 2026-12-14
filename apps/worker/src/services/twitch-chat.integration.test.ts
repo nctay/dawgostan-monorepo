@@ -14,8 +14,14 @@ vi.mock("tmi.js", () => ({
   },
 }));
 vi.mock("../prisma.js", () => {
-  const prisma = new PrismaClient({ datasourceUrl: databaseUrl, log: [{ emit: "event", level: "query" }] });
-  prisma.$on("query", ({ query }) => queries.push(query));
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl }).$extends({
+    query: {
+      $allOperations({ operation, args, query }) {
+        queries.push(operation);
+        return query(args);
+      },
+    },
+  });
   return { prisma };
 });
 
@@ -217,13 +223,13 @@ describe.skipIf(!databaseUrl)("chat ingestion on PostgreSQL", () => {
       .toEqual([{ id: sessionId, startedAt, status: "live" }]);
   });
 
-  it("counts SQL from IRC receipt to queuing a fresh URL", async () => {
+  it("counts Prisma operations from IRC receipt to queuing a fresh URL", async () => {
     const url = `${urlPrefix}fresh.jpg`;
     queries.length = 0;
     await receive(`#${login}`, { id: "fresh" }, url, false);
     const count = queries.length;
     expect(await db.downloadJob.count({ where: { url } })).toBe(1);
-    expect(count).toBe(7);
+    expect(count).toBe(5);
   });
 
   it("queues only media from the current w.tv session when the API replays chat history", async () => {

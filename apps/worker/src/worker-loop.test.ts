@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const fixtures = vi.hoisted(() => ({
   channels: ["slow", "fast", "third", "fourth", "fifth", "sixth"],
   download: vi.fn(), recover: vi.fn(), drain: vi.fn(), disconnect: vi.fn(), twitch: vi.fn(), stopTwitch: vi.fn(), kick: vi.fn(), inbox: vi.fn(), routing: vi.fn(), topics: vi.fn(), configureTwitch: vi.fn(),
-  publication: vi.fn(),
+  publication: vi.fn(), history: vi.fn(),
 }));
 vi.mock("./env.js", () => ({ wtvChannels: fixtures.channels, twitchChannels: [], kickChannels: [] }));
 vi.mock("./prisma.js", () => ({ prisma: {
@@ -24,7 +24,7 @@ vi.mock("./services/kick.js", () => ({
   KickRoster: class { update() {} isApplied() { return false; } },
   runKickCollector: fixtures.kick, processKickInbox: fixtures.inbox,
 }));
-vi.mock("./services/event-routing.js", () => ({ processEventRouting: fixtures.routing, processArchiveChannelRouting: fixtures.publication }));
+vi.mock("./services/event-routing.js", () => ({ processEventRouting: fixtures.routing, processArchiveChannelRouting: fixtures.publication, processArchiveBackfills: fixtures.history }));
 vi.mock("./services/topic-delivery.js", () => ({ processTopicDeliveries: fixtures.topics }));
 vi.mock("./services/public-reposts.js", () => ({ processPublicReposts: vi.fn() }));
 vi.mock("./services/downloader.js", () => ({

@@ -9,6 +9,7 @@ import { prisma } from "./prisma.js";
 import { canRetryTelegramSend, ChatRateLimiter, publicTelegramFetch, telegramCall, telegramSignal } from "./rate-limit.js";
 import { logBotAlert } from "./alert-log.js";
 import { registerTwitchCollection } from "./twitch-collection.js";
+import { registerArchiveBackfill } from "./archive-backfill.js";
 import { registerArchivePublication } from "./archive-publication.js";
 import { createConverterBot } from "./converter.js";
 import { createPublicPolling } from "./public-polling.js";
@@ -49,6 +50,7 @@ adminBot.command("start", async (ctx) => {
 
 registerTwitchCollection(adminBot, answerCallbackQuerySafely);
 registerArchivePublication(adminBot, answerCallbackQuerySafely);
+registerArchiveBackfill(adminBot, answerCallbackQuerySafely);
 
 adminBot.command("live", async (ctx) => {
   const sessions = await prisma.streamSession.findMany({
@@ -284,6 +286,7 @@ try {
     { command: "start", description: "Меню" },
     { command: "collect", description: "Управление сбором Twitch, Kick и w.tv" },
     { command: "publish", description: "Управление публикацией в каналы" },
+    { command: "history", description: "Публикация истории архива" },
     { command: "live", description: "Live-стримы" },
     { command: "streams", description: "Последние стримы" },
     { command: "latest", description: "Последние 10 медиа" },

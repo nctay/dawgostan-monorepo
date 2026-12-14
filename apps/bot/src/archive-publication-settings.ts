@@ -1,4 +1,4 @@
-import { archiveChannelDeliveryScope, parseWtvChannel } from "@dawgostan/core";
+import { archivePublicationScope, parseWtvChannel } from "@dawgostan/core";
 import type { Prisma } from "@prisma/client";
 import { env, privateStreamerLogins } from "./env.js";
 import { prisma } from "./prisma.js";
@@ -18,9 +18,9 @@ export async function connectPublicationChannel(destination: Destination, adminI
   return prisma.$transaction(async tx => {
     const { chatId } = destination;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
-    if (await isReservedDestination(tx, chatId)) return null;
     const existing = await tx.archiveChannel.findUnique({ where: { chatId } });
-    if (existing) return existing;
+    if (existing) return !existing.legacy || existing.legacyActive ? existing : null;
+    if (await isReservedDestination(tx, chatId)) return null;
     const channel = await tx.archiveChannel.create({ data: destination });
     await tx.adminAuditLog.create({ data: {
       adminUsername: String(adminId), action: "archive_channel_connect", entityType: "archive_channel", entityId: chatId,
@@ -57,7 +57,7 @@ export async function savePublicationChange(chatId: string, revision: number, ch
     const channel = await tx.archiveChannel.findUnique({ where: { chatId }, include: {
       sources: { where: { endsAt: null }, select: { streamerId: true } },
     } });
-    if (!channel || channel.revision !== revision) return "stale";
+    if (!channel || channel.revision !== revision || (channel.legacy && !channel.legacyActive)) return "stale";
     const currentIds = channel.sources.map(source => source.streamerId);
     const nextIds = change.kind === "sources" ? [...new Set(change.streamerIds)] : [];
     const added = nextIds.filter(id => !currentIds.includes(id));
@@ -65,7 +65,7 @@ export async function savePublicationChange(chatId: string, revision: number, ch
     const status = change.kind === "disable" ? "disabled" : nextIds.length ? "active" : "finished";
     if (channel.status === status && !added.length && !removed.length) return "unchanged";
     if (change.kind === "sources") {
-      if (await isReservedDestination(tx, chatId)) return "reserved";
+      if (!channel.legacyActive && await isReservedDestination(tx, chatId)) return "reserved";
       const nextAccounts = await tx.streamer.findMany({ where: { id: { in: nextIds } }, select: { login: true } });
       if (nextAccounts.length !== nextIds.length || nextAccounts.some(account => privateStreamerLogins.has(account.login.toLowerCase()))) return "ineligible";
     }
@@ -80,6 +80,7 @@ export async function savePublicationChange(chatId: string, revision: number, ch
     });
     if (change.kind === "disable") {
       await tx.archiveChannelSource.updateMany({ where: { chatId, retiredAt: null }, data: { retiredAt: now } });
+      await tx.archiveBackfill.updateMany({ where: { chatId, status: { in: ["active", "paused"] } }, data: { status: "cancelled", enqueuing: false } });
       // Keep requests that already started and uncertain results visible for reconciliation.
       await tx.$executeRaw`
         UPDATE topic_deliveries SET
@@ -87,7 +88,7 @@ export async function savePublicationChange(chatId: string, revision: number, ch
           status = CASE WHEN status IN ('pending', 'failed') THEN 'skipped'::"TopicDeliveryStatus" ELSE status END,
           "nextAttemptAt" = NULL,
           "lastError" = CASE WHEN status IN ('pending', 'failed') THEN 'Destination disabled' ELSE "lastError" END
-        WHERE "chatId" = ${chatId} AND scope = ${archiveChannelDeliveryScope} AND NOT "destinationRetired"
+        WHERE "chatId" = ${chatId} AND scope = ${archivePublicationScope(channel)} AND NOT "destinationRetired"
           AND status IN ('pending', 'failed', 'sending', 'unknown')`;
     }
     await tx.archiveChannel.update({ where: { chatId }, data: { status, revision: { increment: 1 } } });

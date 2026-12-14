@@ -90,6 +90,27 @@ describe.skipIf(!databaseUrl)("archive publication in the admin bot", () => {
         .toMatchObject({ enabled: false, revision: 1 });
       expect(await db.archiveChannel.findUnique({ where: { chatId } })).toMatchObject({ status: "active", revision: 1 });
 
+      const historicUrl = `https://media.example/${suffix}-history.jpg`;
+      const historicDate = new Date("2026-11-30T12:00:00Z");
+      await db.chatPost.create({ data: {
+        streamSession: { create: { streamerId: streamer.id, startedAt: historicDate } },
+        authorName: "viewer", messageText: historicUrl, originalUrl: historicUrl, normalizedUrl: historicUrl,
+        postedAt: historicDate, status: "stored",
+        asset: { create: { originalUrl: historicUrl, normalizedUrl: historicUrl, mediaType: "image", status: "stored",
+          telegramChatId: "-100", telegramMessageId: 123 } },
+      } });
+      await command(`/history ${chatId} 2026-11-30 2026-11-30`);
+      expect(send.mock.calls.at(-1)?.[1]).toContain("1 медиа");
+      expect(await db.archiveBackfill.count()).toBe(0);
+      await callback(button("history:confirm:"));
+      const job = await db.archiveBackfill.findFirstOrThrow({ include: { items: true } });
+      expect(job).toMatchObject({ planned: 1, status: "active", items: [expect.objectContaining({ backfillId: job.id })] });
+      await callback(button("history:pause:"));
+      expect(await db.archiveBackfill.findUnique({ where: { id: job.id } })).toMatchObject({ status: "paused" });
+      await callback(button("history:resume:"));
+      expect(await db.archiveBackfill.findUnique({ where: { id: job.id } })).toMatchObject({ status: "active" });
+      await callback(`pub:open:${chatId}`);
+
       const url = `https://media.example/${suffix}.jpg`;
       const post = await db.chatPost.create({ data: {
         streamSession: { create: { streamerId: streamer.id, startedAt: new Date() } },
@@ -112,6 +133,7 @@ describe.skipIf(!databaseUrl)("archive publication in the admin bot", () => {
       expect(await db.topicDelivery.findUnique({ where: { id: pending.id } })).toMatchObject({ status: "skipped", destinationRetired: true });
       expect(await db.topicDelivery.findUnique({ where: { id: inFlight.id } })).toMatchObject({ status: "sending", destinationRetired: true });
       expect(await db.adminAuditLog.count({ where: { entityType: "archive_channel", entityId: chatId } })).toBe(4);
+      expect(await db.archiveBackfill.findUnique({ where: { id: job.id } })).toMatchObject({ status: "cancelled" });
     } finally {
       await db.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await db.$disconnect();

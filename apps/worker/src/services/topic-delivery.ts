@@ -1,14 +1,14 @@
 import type { Prisma } from "@prisma/client";
-import { archiveChannelDeliveryScope } from "@dawgostan/core";
-import { privateStreamerLogins } from "../env.js";
+import { archiveChannelDeliveryScope, archivePublicationScope } from "@dawgostan/core";
+import { env, privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
 import { isIgnoredChatAuthor } from "./chat-filter.js";
-import { publicChannelCaption, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
+import { publicChannelCaption, publicChannelSendLimiter, publicRepeatWindowMs, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
 import { eventRosterSchema } from "./archive-event-config.js";
 
 type Destination = { chatId: string; messageThreadId: number };
-export type TopicDeliveryInput = { scope: string; destination: Destination; chatPostId: string; assetId: string };
+export type TopicDeliveryInput = { scope: string; destination: Destination; chatPostId: string; assetId: string; backfillId?: string };
 const postInclude = { asset: true, streamSession: { include: { streamer: true } } } satisfies Prisma.ChatPostInclude;
 type SourcePost = Prisma.ChatPostGetPayload<{ include: typeof postInclude }>;
 
@@ -32,24 +32,34 @@ async function allowedPost(client: Prisma.TransactionClient, chatPostId: string,
 
 /** scope identifies the caller's deduplication boundary, e.g. `${eventId}:${participantId}`. */
 export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
-  const { scope, destination: { chatId, messageThreadId }, chatPostId, assetId } = input;
+  const { scope, destination: { chatId, messageThreadId }, chatPostId, assetId, backfillId } = input;
   if (!scope.trim() || !/^-100\d+$/.test(chatId) || !Number.isSafeInteger(messageThreadId) || messageThreadId < 0 || messageThreadId > 2_147_483_647) {
     throw new Error("An explicit channel/supergroup chat_id and nonnegative thread key are required");
   }
   const post = await allowedPost(prisma, chatPostId, assetId);
   if (!post) return null;
-  const managedChannel = scope === archiveChannelDeliveryScope;
   return prisma.$transaction(async tx => {
-    if (managedChannel) {
-      if (messageThreadId !== 0) return null;
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
+    const rootChannel = messageThreadId === 0;
+    if (rootChannel) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
+    const channel = rootChannel ? await tx.archiveChannel.findUnique({ where: { chatId } }) : null;
+    const migrated = channel?.legacyActive && archivePublicationScope(channel) === scope;
+    const managedChannel = scope === archiveChannelDeliveryScope || migrated;
+    if (backfillId) {
+      if (!channel || !managedChannel || (channel.legacy && !channel.legacyActive)) return null;
+      const backfill = await tx.archiveBackfill.findFirst({ where: {
+        id: backfillId, chatId, status: "active", enqueuing: true, streamerIds: { has: post.streamSession.streamerId },
+        startsAt: { lte: post.postedAt }, endsAt: { gt: post.postedAt }, items: { some: { assetId } },
+      }, select: { id: true } });
+      if (!backfill) return null;
+    } else if (managedChannel) {
+      if (!rootChannel || channel?.legacy === "original") return null;
       const source = await tx.archiveChannelSource.findFirst({ where: {
         chatId, streamerId: post.streamSession.streamerId, retiredAt: null, startsAt: { lte: post.postedAt },
         OR: [{ endsAt: null }, { endsAt: { gt: post.postedAt } }],
       }, select: { streamerId: true } });
       if (!source) return null;
     }
-    await tx.topicDelivery.createMany({ data: [{ scope, chatId, messageThreadId, chatPostId, assetId }], skipDuplicates: true });
+    await tx.topicDelivery.createMany({ data: [{ scope, chatId, messageThreadId, chatPostId, assetId, backfillId }], skipDuplicates: true });
     const delivery = await tx.topicDelivery.findUniqueOrThrow({
       where: { scope_chatId_messageThreadId_assetId: { scope, chatId, messageThreadId, assetId } },
     });
@@ -58,7 +68,7 @@ export async function enqueueTopicDelivery(input: TopicDeliveryInput) {
       where: { id: delivery.id, status: "skipped", ...(!managedChannel ? { destinationRetired: false } : {}),
         nextFileOffset: 0, messageIds: { isEmpty: true }, hadUncertainOutcome: false,
         attempts: { none: { status: { in: ["sending", "delivered", "unknown"] } } } },
-      data: { chatPostId, destinationRetired: false, status: "pending", nextAttemptAt: new Date(), lastError: null },
+      data: { chatPostId, backfillId: backfillId ?? null, destinationRetired: false, status: "pending", nextAttemptAt: new Date(), lastError: null },
     });
     return tx.topicDelivery.findUniqueOrThrow({ where: { id: delivery.id } });
   });
@@ -94,6 +104,9 @@ export async function resolveUnknownTopicDelivery(id: string, result: { outcome:
       if (attempt.messageIds.length) throw new Error("This batch already contains confirmed messages; reconcile its full message IDs");
       await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: new Date(), lastError: null } });
       await tx.topicDeliveryAttempt.update({ where: { id: attempt.id }, data: { status: "failed", lastError: "Operator confirmed not sent", finishedAt: new Date() } });
+      if (delivery.backfillId && delivery.chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID && attempt.fileOffset === 0) {
+        await releaseOriginalHistoryClaim(tx, delivery.assetId, attempt.startedAt);
+      }
     } else {
       const ids = result.messageIds;
       if (ids.length !== attempt.itemCount || new Set(ids).size !== ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0) ||
@@ -103,10 +116,23 @@ export async function resolveUnknownTopicDelivery(id: string, result: { outcome:
       await tx.topicDelivery.update({ where: { id }, data: { status: complete ? "delivered" : "pending", nextFileOffset: next,
         messageIds: { push: ids }, nextAttemptAt: complete ? null : new Date(), lastError: null } });
       await tx.topicDeliveryAttempt.update({ where: { id: attempt.id }, data: { status: "delivered", messageIds: ids, lastError: null, finishedAt: new Date() } });
+      if (delivery.backfillId && delivery.chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID && attempt.fileOffset === 0) {
+        await tx.asset.updateMany({ where: { id: delivery.assetId, publicTelegramPublishedAt: attempt.startedAt },
+          data: { publicTelegramChatId: delivery.chatId, publicTelegramMessageId: ids[0],
+            publicTelegramPublishedAt: new Date(), publicTelegramConfirmedAt: new Date() } });
+      }
     }
     if (delivery.destinationRetired) await skipRetiredDelivery(tx, id);
     return true;
   });
+}
+
+const sendingAllowed = { OR: [
+  { backfillId: null }, { backfill: { status: { in: ["active", "completed"] } } },
+] } satisfies Prisma.TopicDeliveryWhereInput;
+
+async function releaseOriginalHistoryClaim(tx: Prisma.TransactionClient, assetId: string, claimedAt: Date) {
+  await tx.asset.updateMany({ where: { id: assetId, publicTelegramPublishedAt: claimedAt }, data: { publicTelegramPublishedAt: null } });
 }
 
 async function reserveBatch(id: string) {
@@ -114,11 +140,11 @@ async function reserveBatch(id: string) {
     const target = await tx.topicDelivery.findUnique({ where: { id }, select: { chatId: true } });
     if (!target) return;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${target.chatId}))`;
-    const delivery = await tx.topicDelivery.findUnique({ where: { id } });
+    const delivery = await tx.topicDelivery.findUnique({ where: { id }, include: { chatPost: { select: { postedAt: true } } } });
     if (!delivery) return;
     const now = new Date();
     const claim = await tx.topicDelivery.updateMany({
-      where: { id, status: "pending", nextAttemptAt: { lte: now } }, data: { status: "sending", nextAttemptAt: null },
+      where: { id, status: "pending", nextAttemptAt: { lte: now }, ...sendingAllowed }, data: { status: "sending", nextAttemptAt: null },
     });
     if (!claim.count) return;
     if (delivery.destinationRetired) {
@@ -129,6 +155,12 @@ async function reserveBatch(id: string) {
       ? await tx.archiveEvent.findUnique({ where: { id: delivery.scope.slice(0, -":channel".length) }, select: { chatId: true, roster: true } }) : null;
     const personalChannel = event?.chatId === delivery.chatId && eventRosterSchema.parse(event.roster).some(person => person.personalChannel);
     if (personalChannel) {
+      const staging = await tx.archiveBackfill.findFirst({ where: { chatId: delivery.chatId, enqueuing: true,
+        status: { in: ["active", "paused"] }, startsAt: { lte: delivery.chatPost.postedAt } }, select: { id: true } });
+      if (staging && delivery.nextFileOffset === 0 && !delivery.hadUncertainOutcome) {
+        await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: new Date(+now + 5000) } });
+        return;
+      }
       // Finish started/uncertain media before an older late arrival; otherwise drain oldest first.
       const inFlight = await tx.topicDelivery.findFirst({ where: { scope: delivery.scope, chatId: delivery.chatId,
         id: { not: id }, status: "sending", destinationRetired: false }, select: { id: true, nextAttemptAt: true } });
@@ -168,11 +200,25 @@ async function reserveBatch(id: string) {
       await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: retryAt } });
       return;
     }
+    const originalHistory = !!delivery.backfillId && delivery.chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID && delivery.nextFileOffset === 0;
+    if (originalHistory) {
+      if (post.asset.publicTelegramChatId === delivery.chatId && (post.asset.publicTelegramConfirmedAt || post.asset.publicTelegramMessageId)) {
+        await tx.topicDelivery.update({ where: { id }, data: { status: "skipped", lastError: "Already published to the original channel" } });
+        return;
+      }
+      const claim = await tx.asset.updateMany({ where: { id: post.asset.id, OR: [
+        { publicTelegramPublishedAt: null }, { publicTelegramPublishedAt: { lte: new Date(+now - publicRepeatWindowMs) } },
+      ] }, data: { publicTelegramPublishedAt: now } });
+      if (!claim.count) {
+        await tx.topicDelivery.update({ where: { id }, data: { status: "pending", nextAttemptAt: new Date(+now + 30_000) } });
+        return;
+      }
+    }
     const attempt = await tx.topicDeliveryAttempt.create({ data: { deliveryId: id, fileOffset: delivery.nextFileOffset, itemCount, startedAt: now } });
     await tx.topicDeliveryGroup.update({ where: { chatId: delivery.chatId }, data: { nextSendAt: new Date(now.getTime() + 1100) } });
     const caption = publicChannelCaption({ ...post, streamerLogin: post.streamSession.streamer.login,
       sourcePlatform: post.streamSession.streamer.platform, streamStartedAt: post.streamSession.startedAt }, { omitStreamerTag: personalChannel });
-    return { delivery, attempt, asset: post.asset, caption };
+    return { delivery, attempt, asset: post.asset, caption, originalHistory };
   });
 }
 
@@ -195,7 +241,7 @@ async function startArchiveChannelSend(where: Prisma.TopicDeliveryWhereInput, ch
     await prisma.$transaction(async tx => {
       // Share the stop action's lock up to dispatch, without keeping it during the Telegram round trip.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chatId}))`;
-      const active = await tx.topicDelivery.findFirst({ where: { ...where, destinationRetired: false }, select: { id: true } });
+      const active = await tx.topicDelivery.findFirst({ where: { ...where, destinationRetired: false, ...sendingAllowed }, select: { id: true } });
       if (!active || signal.aborted) return;
       request = send();
       void request.catch(() => {});
@@ -211,24 +257,30 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
   if (signal?.aborted) return;
   await recoverAbandonedBatches();
   while (!signal?.aborted) {
-    const candidate = await prisma.topicDelivery.findFirst({ where: { status: "pending", nextAttemptAt: { lte: new Date() } },
+    const candidate = await prisma.topicDelivery.findFirst({ where: { status: "pending", nextAttemptAt: { lte: new Date() }, ...sendingAllowed },
       orderBy: [{ nextAttemptAt: "asc" }, { createdAt: "asc" }, { id: "asc" }], select: { id: true } });
     if (!candidate) return;
     const batch = await reserveBatch(candidate.id);
     if (!batch) continue;
     const sendingWhere = { id: batch.delivery.id, status: "sending", attempts: { some: { id: batch.attempt.id, status: "sending" } } } satisfies Prisma.TopicDeliveryWhereInput;
     let messageIds: number[];
-    const managedChannel = batch.delivery.scope === archiveChannelDeliveryScope;
+    const managedChannel = batch.delivery.messageThreadId === 0;
     try {
       const requestSignal = AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
       const send = () => sendStoredTelegramMediaBatch(batch.delivery.chatId, batch.asset, batch.caption, batch.delivery.nextFileOffset,
         { messageThreadId: batch.delivery.messageThreadId || undefined, signal: requestSignal });
-      const started = signal?.aborted ? undefined : managedChannel
-        ? await startArchiveChannelSend(sendingWhere, batch.delivery.chatId, requestSignal, send) : { request: send() };
+      const start = () => signal?.aborted ? Promise.resolve(undefined) : managedChannel
+        ? startArchiveChannelSend(sendingWhere, batch.delivery.chatId, requestSignal, send) : Promise.resolve({ request: send() });
+      const started = batch.delivery.backfillId && batch.delivery.chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID
+        ? await publicChannelSendLimiter.schedule(async () => {
+          const dispatch = await start();
+          return dispatch && { request: Promise.resolve(await dispatch.request) };
+        }) : await start();
       if (!started) {
         await prisma.$transaction(async tx => {
           const claimed = await tx.topicDelivery.updateMany({ where: sendingWhere, data: { status: "pending", nextAttemptAt: new Date() } });
           if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "failed", lastError: "Cancelled before request", finishedAt: new Date() } });
+          if (claimed.count && batch.originalHistory) await releaseOriginalHistoryClaim(tx, batch.asset.id, batch.attempt.startedAt);
           if (managedChannel) await skipRetiredDelivery(tx, candidate.id);
         });
         continue;
@@ -259,6 +311,7 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
         if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: {
           status: definiteRefusal ? "failed" : "unknown", lastError, finishedAt: new Date(),
         } });
+        if (claimed.count && batch.originalHistory && definiteRefusal) await releaseOriginalHistoryClaim(tx, batch.asset.id, batch.attempt.startedAt);
         if (managedChannel && definiteRefusal) await skipRetiredDelivery(tx, candidate.id);
         if (rateLimited) {
           await tx.topicDeliveryGroup.updateMany({ where: { chatId: batch.delivery.chatId, nextSendAt: { lt: retryAt } }, data: { nextSendAt: retryAt } });
@@ -277,6 +330,11 @@ export async function processTopicDeliveries(signal?: AbortSignal): Promise<void
         nextAttemptAt: complete ? null : new Date(), lastError: null,
       } });
       if (claimed.count) await tx.topicDeliveryAttempt.update({ where: { id: batch.attempt.id }, data: { status: "delivered", messageIds, finishedAt: new Date() } });
+      if (claimed.count && batch.originalHistory) await tx.asset.updateMany({
+        where: { id: batch.asset.id, publicTelegramPublishedAt: batch.attempt.startedAt },
+        data: { publicTelegramChatId: batch.delivery.chatId, publicTelegramMessageId: messageIds[0],
+          publicTelegramPublishedAt: new Date(), publicTelegramConfirmedAt: new Date() },
+      });
       if (managedChannel && !complete) await skipRetiredDelivery(tx, candidate.id);
     });
   }

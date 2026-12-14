@@ -479,9 +479,12 @@ model TopicDelivery {
   asset            Asset               @relation(fields: [assetId], references: [id], onDelete: Cascade)
   chatPost         ChatPost            @relation(fields: [chatPostId], references: [id], onDelete: Cascade)
   attempts         TopicDeliveryAttempt[]
+  backfillId       String?
+  backfill         ArchiveBackfill?    @relation(fields: [backfillId], references: [id], onDelete: SetNull)
 
   @@unique([scope, chatId, messageThreadId, assetId])
   @@index([status, nextAttemptAt])
+  @@index([backfillId, status])
   @@map("topic_deliveries")
 }
 
@@ -531,15 +534,58 @@ enum ArchiveChannelStatus {
   disabled
 }
 
+enum ArchiveChannelLegacy {
+  original
+  personal
+}
+
 model ArchiveChannel {
   chatId    String               @id
   title     String
   username  String?
   status    ArchiveChannelStatus @default(idle)
   revision  Int                  @default(0)
+  legacy    ArchiveChannelLegacy?
+  legacyActive Boolean           @default(false)
+  legacyEventId String?          @unique
   sources   ArchiveChannelSource[]
+  backfills ArchiveBackfill[]
 
   @@map("archive_channels")
+}
+
+enum ArchiveBackfillStatus {
+  active
+  paused
+  completed
+  cancelled
+}
+
+model ArchiveBackfill {
+  id         String                @id @default(cuid())
+  chatId     String
+  streamerIds String[]
+  startsAt   DateTime
+  endsAt     DateTime
+  planned    Int
+  status     ArchiveBackfillStatus @default(active)
+  enqueuing  Boolean               @default(true)
+  createdAt  DateTime              @default(now())
+  channel    ArchiveChannel        @relation(fields: [chatId], references: [chatId], onDelete: Restrict)
+  deliveries TopicDelivery[]
+  items      ArchiveBackfillItem[]
+
+  @@index([chatId, status])
+  @@map("archive_backfills")
+}
+
+model ArchiveBackfillItem {
+  backfillId String
+  assetId    String
+  backfill   ArchiveBackfill @relation(fields: [backfillId], references: [id], onDelete: Cascade)
+
+  @@id([backfillId, assetId])
+  @@map("archive_backfill_items")
 }
 
 model ArchiveChannelSource {

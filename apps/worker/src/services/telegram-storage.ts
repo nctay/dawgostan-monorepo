@@ -10,7 +10,7 @@ import { prisma } from "../prisma.js";
 import { logServiceAlert } from "../alert-log.js";
 import { isIgnoredChatAuthor, stripSkipTelegramPublicTag } from "./chat-filter.js";
 import { SerialRateLimiter } from "./rate-limit.js";
-import { isOriginalPublicSource } from "./public-source.js";
+import { beginOriginalPublication, isOriginalPublicSource, mayPublishOriginal, type OriginalSource } from "./public-source.js";
 
 const { h64ToString } = await xxhash();
 let bot: Bot | null = null;
@@ -79,7 +79,7 @@ export type StoreMediaMetadata = {
   videoMetadata?: VideoMetadata;
 };
 
-export type PublicTelegramMediaMetadata = Pick<StoreMediaMetadata, "streamerLogin" | "sourcePlatform" | "streamStartedAt" | "authorName" | "messageText" | "skipTelegramPublic">;
+export type PublicTelegramMediaMetadata = Pick<StoreMediaMetadata, "streamerLogin" | "sourcePlatform" | "streamStartedAt" | "authorName" | "messageText" | "skipTelegramPublic"> & OriginalSource;
 
 function telegramBot(): Bot {
   if (!env.TELEGRAM_BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN is not configured");
@@ -223,7 +223,7 @@ export async function publishStoredTelegramMedia(
     console.log(`[telegram] skip public channel user_tag streamer=${metadata.streamerLogin}`);
     return;
   }
-  if (!env.TELEGRAM_PUBLIC_CHANNEL_ID || !isOriginalPublicSource(metadata.streamerLogin, metadata.sourcePlatform)) return;
+  if (!await mayPublishOriginal(metadata)) return;
   if (privateStreamerLogins.has(metadata.streamerLogin.toLowerCase())) {
     console.log(`[telegram] skip public channel private_streamer=${metadata.streamerLogin}`);
     return;
@@ -238,7 +238,7 @@ export async function publishStoredTelegramMedia(
   });
   if (!claim.count) return;
 
-  let copied: { telegramChatId: string; telegramMessageId: number };
+  let copied: { telegramChatId: string; telegramMessageId: number } | null;
   try {
     copied = await publishTelegramMedia(asset, metadata);
   } catch (error) {
@@ -249,6 +249,10 @@ export async function publishStoredTelegramMedia(
     throw error;
   }
 
+  if (!copied) {
+    await prisma.asset.updateMany({ where: { id: asset.id, publicTelegramPublishedAt: claimedAt }, data: { publicTelegramPublishedAt: null } });
+    return;
+  }
   await prisma.asset.update({
     where: { id: asset.id },
     data: { publicTelegramChatId: copied.telegramChatId, publicTelegramMessageId: copied.telegramMessageId,
@@ -314,11 +318,21 @@ function positiveInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
-async function publishTelegramMedia(asset: TelegramStoredAsset, metadata: PublicTelegramMediaMetadata): Promise<{ telegramChatId: string; telegramMessageId: number }> {
-  const copied = await publicChannelSendLimiter.schedule(() =>
-    sendStoredTelegramMedia(env.TELEGRAM_PUBLIC_CHANNEL_ID!, asset, publicChannelCaption(metadata)),
-  );
-  return { telegramChatId: env.TELEGRAM_PUBLIC_CHANNEL_ID!, telegramMessageId: copied.message_id };
+async function publishTelegramMedia(asset: TelegramStoredAsset, metadata: PublicTelegramMediaMetadata): Promise<{ telegramChatId: string; telegramMessageId: number } | null> {
+  const chatId = env.TELEGRAM_PUBLIC_CHANNEL_ID;
+  if (!chatId) return null;
+  return publicChannelSendLimiter.schedule(async () => {
+    const caption = publicChannelCaption(metadata);
+    const count = Math.max(1, asset.telegramFileIds?.length ?? 0);
+    let first: number | undefined;
+    for (let offset = 0; offset < count; offset += telegramMediaGroupMaxItems) {
+      const dispatched = await beginOriginalPublication(metadata, () => sendStoredTelegramMediaBatch(chatId, asset, caption, offset));
+      if (!dispatched) break;
+      const copied = await dispatched.request;
+      first ??= copied.message_id;
+    }
+    return first === undefined ? null : { telegramChatId: chatId, telegramMessageId: first };
+  });
 }
 
 async function sendStoredTelegramMedia(chatId: string, asset: TelegramStoredAsset, caption: string): Promise<{ message_id: number }> {
