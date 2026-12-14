@@ -72,6 +72,7 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await prisma.topicDelivery.deleteMany();
     await prisma.topicDeliveryGroup.deleteMany();
     await prisma.archiveEvent.deleteMany();
+    await prisma.archiveBackfill.deleteMany();
     await prisma.archiveChannel.deleteMany();
     await prisma.blockedMedia.deleteMany();
     await prisma.streamer.deleteMany();
@@ -439,6 +440,95 @@ describe.skipIf(!databaseUrl)("event media routing on PostgreSQL", () => {
     await wtv.processRetiredWtvMessages();
     expect(await prisma.chatPost.count({ where: { streamSessionId: source.streamSessionId, rawTwitchMessageId: "wtv:789:managed" } })).toBe(1);
     expect(await prisma.wtvPendingMessage.count()).toBe(0);
+  });
+
+  it("stages history before newer personal deliveries and safely pauses and resumes", async () => {
+    const { prisma } = await import("../prisma.js");
+    const { processArchiveBackfills, processArchiveChannelRouting } = await import("./event-routing.js");
+    const { processTopicDeliveries } = await import("./topic-delivery.js");
+    const older = await post({ login: "melharucos", externalId: "26819117", at: new Date(+startsAt - 1000) });
+    const recent = await post({ login: "melharucos", externalId: "26819117" });
+    const account = await prisma.streamer.findFirstOrThrow({ where: { login: "melharucos" } });
+    const chatId = "-100701";
+    const channel = await prisma.archiveChannel.create({ data: {
+      chatId, title: "Personal", legacy: "personal", legacyActive: true, legacyEventId: "melharucos-channel", status: "active",
+      sources: { create: { streamerId: account.id, startsAt } },
+    } });
+    await prisma.archiveEvent.create({ data: { id: channel.legacyEventId!, name: "old route", chatId, startsAt, roster: [
+      { id: "melharucos", name: "melharucos", messageThreadId: 0, personalChannel: true,
+        accounts: [{ platform: "twitch", externalId: "26819117", login: "melharucos" }] },
+    ] } });
+    await processArchiveChannelRouting();
+    const job = await prisma.archiveBackfill.create({ data: { chatId, streamerIds: [account.id],
+      startsAt: new Date(+startsAt - 5000), endsAt: startsAt, planned: 1, items: { create: { assetId: older.assetId! } } } });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await processTopicDeliveries();
+    expect(requests).toHaveLength(0);
+    await processArchiveBackfills();
+    await prisma.archiveBackfill.update({ where: { id: job.id }, data: { status: "paused" } });
+    vi.setSystemTime(Date.now() + 10_000);
+    await processTopicDeliveries();
+    expect(requests).toHaveLength(0);
+    await prisma.archiveBackfill.update({ where: { id: job.id }, data: { status: "active" } });
+    await processArchiveBackfills(); await deliver(); await processArchiveBackfills();
+    const delivered = await prisma.topicDelivery.findMany({ where: { chatId }, orderBy: { updatedAt: "asc" } });
+    expect(delivered.map(row => row.chatPostId)).toEqual([older.id, recent.id]);
+    expect(delivered.map(row => row.status)).toEqual(["delivered", "delivered"]);
+    expect(requests.every(row => !String(row.caption).includes("melharucos_stream"))).toBe(true);
+    expect(await prisma.archiveBackfill.findUnique({ where: { id: job.id } })).toMatchObject({ status: "completed" });
+    await processArchiveBackfills(); await processArchiveChannelRouting(); await deliver();
+    expect(requests).toHaveLength(2);
+  });
+
+  it("migrates the two legacy destinations idempotently and restores their routing on rollback", async () => {
+    vi.stubEnv("TELEGRAM_PUBLIC_CHANNEL_ID", "-100901");
+    vi.resetModules();
+    const { prisma } = await import("../prisma.js");
+    const original = await post({ platform: "twitch", login: "baseline", externalId: "893" });
+    await post({ platform: "wtv", login: "baseline", externalId: "wtv:894" });
+    await post({ platform: "kick", login: "baseline", externalId: "kick:895" });
+    const personal = await post({ login: "melharucos", externalId: "26819117" });
+    const personalChat = "-100902";
+    const scope = "melharucos-channel:channel";
+    await prisma.archiveEvent.create({ data: { id: "melharucos-channel", name: "existing", chatId: personalChat, startsAt, roster: [
+      { id: "melharucos", name: "melharucos", messageThreadId: 0, personalChannel: true,
+        accounts: [{ platform: "twitch", externalId: "26819117", login: "melharucos" }] },
+    ] } });
+    const { enqueueTopicDelivery } = await import("./topic-delivery.js");
+    const queued = await enqueueTopicDelivery({ scope, destination: { chatId: personalChat, messageThreadId: 0 }, chatPostId: personal.id, assetId: personal.assetId! });
+    const { migratePublication } = await import("./archive-publication-migration.js");
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (input.endsWith("/getMe")) return Response.json({ ok: true, result: { id: 1 } });
+      if (input.endsWith("/getChatMember")) return Response.json({ ok: true, result: { status: "administrator", can_post_messages: true } });
+      if (input.endsWith("/getChat")) {
+        const { chat_id } = JSON.parse(String(init?.body)) as { chat_id: string };
+        return Response.json({ ok: true, result: { id: +chat_id, type: "channel", title: chat_id } });
+      }
+      throw new Error("Unexpected verification call");
+    });
+    const plan = await migratePublication();
+    expect(plan).toMatchObject({ counts: { original: 3, personal: 1 } });
+    if (!("fingerprint" in plan)) throw new Error("Missing migration fingerprint");
+    await expect(migratePublication("apply", "wrong")).rejects.toThrow("checked fingerprint");
+    expect(await prisma.archiveChannel.count()).toBe(0);
+    expect(await migratePublication("apply", plan.fingerprint)).toMatchObject({ result: ["activated", "activated"] });
+    expect(await migratePublication("apply", plan.fingerprint)).toMatchObject({ result: ["already_active", "already_active"] });
+    vi.unstubAllGlobals();
+
+    const { processArchiveChannelRouting, processEventRouting } = await import("./event-routing.js");
+    await processEventRouting(); await processArchiveChannelRouting(); await deliver();
+    expect(await prisma.topicDelivery.findMany({ select: { id: true, status: true } })).toEqual([{ id: queued?.id, status: "delivered" }]);
+    expect(requests).toHaveLength(1);
+    const { mayPublishOriginal } = await import("./public-source.js");
+    const metadata = { streamerLogin: "baseline", postedAt: original.postedAt };
+    expect(await mayPublishOriginal(metadata)).toBe(true);
+    await prisma.archiveChannelSource.updateMany({ where: { chatId: "-100901" }, data: { endsAt: startsAt } });
+    expect(await mayPublishOriginal(metadata)).toBe(false);
+    expect(await migratePublication("rollback")).toEqual({ rollback: 2 });
+    expect(await mayPublishOriginal(metadata)).toBe(true);
+    await processEventRouting(); await processArchiveChannelRouting(); await deliver();
+    expect(requests).toHaveLength(1);
   });
 
 });

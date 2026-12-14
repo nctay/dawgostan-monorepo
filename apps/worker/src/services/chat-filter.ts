@@ -1,4 +1,6 @@
-export const ignoredChatAuthors = new Set(["nightbot", "streamelements", "reyohoho", "ratecommunity", "botductor"]);
+import { ignoredChatAuthors } from "@dawgostan/core";
+
+export { ignoredChatAuthors };
 
 export function isIgnoredChatCommand(messageText: string): boolean {
   const text = messageText.trim();

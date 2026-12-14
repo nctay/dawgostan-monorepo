@@ -2,7 +2,7 @@ import { logServiceAlert, classifyOperationalError } from "../alert-log.js";
 import { env, privateStreamerLogins } from "../env.js";
 import { prisma } from "../prisma.js";
 import { isIgnoredChatAuthor } from "./chat-filter.js";
-import { isOriginalPublicSource } from "./public-source.js";
+import { beginOriginalPublication, mayPublishOriginal } from "./public-source.js";
 import { publicChannelCaption, publicChannelSendLimiter, publicRepeatWindowMs, sendStoredTelegramMediaBatch, telegramMediaGroupMaxItems } from "./telegram-storage.js";
 
 const leaseMs = 10 * 60 * 1000;
@@ -15,13 +15,14 @@ async function reserveBatch(id: string) {
     if (!locked.count) return;
     const post = await tx.chatPost.findUniqueOrThrow({
       where: { id },
-      include: { asset: true, streamSession: { select: { startedAt: true, streamer: { select: { login: true, platform: true } } } } },
+      include: { asset: true, streamSession: { select: { startedAt: true, streamer: { select: { id: true, login: true, platform: true } } } } },
     });
     const { asset, streamSession, publicFileOffset: offset } = post;
     const streamerLogin = streamSession.streamer.login;
+    const source = { streamerId: streamSession.streamer.id, streamerLogin, sourcePlatform: streamSession.streamer.platform, postedAt: post.postedAt };
     if (!asset?.telegramChatId || !asset.telegramMessageId || asset.visibility !== "public" || asset.status !== "stored" ||
         post.status !== "stored" || post.skipTelegramPublic || isIgnoredChatAuthor(post.authorName) || privateStreamerLogins.has(streamerLogin.toLowerCase()) ||
-        !isOriginalPublicSource(streamerLogin, streamSession.streamer.platform)) {
+        !await mayPublishOriginal(source, tx)) {
       await tx.chatPost.update({ where: { id }, data: { publicRetryAt: null } });
       if (asset && post.publicClaimedAt && offset === 0) {
         await tx.asset.updateMany({
@@ -59,7 +60,7 @@ async function reserveBatch(id: string) {
       data: { publicClaimedAt: claimedAt, publicFileOffset: next, publicRetryAt: more ? lease : null },
     });
     const caption = publicChannelCaption({ ...post, sourcePlatform: streamSession.streamer.platform, streamerLogin, streamStartedAt: streamSession.startedAt });
-    return { asset, caption, offset, more, where: { id, publicClaimedAt: claimedAt, publicFileOffset: next } };
+    return { asset, caption, offset, more, source, where: { id, publicClaimedAt: claimedAt, publicFileOffset: next } };
   });
 }
 
@@ -89,7 +90,12 @@ async function deliverNextBatch(chatId: string, postId: string, signal?: AbortSi
 
   let sent: { message_id: number };
   try {
-    sent = await sendStoredTelegramMediaBatch(chatId, asset, batch.caption, offset);
+    const dispatched = await beginOriginalPublication(batch.source, () => sendStoredTelegramMediaBatch(chatId, asset, batch.caption, offset, { signal }));
+    if (!dispatched) {
+      await releaseBatch(null);
+      return;
+    }
+    sent = await dispatched.request;
   } catch (error) {
     const api = error as { error_code?: number; parameters?: { retry_after?: number } } | null;
     const code = classifyOperationalError(error).code;

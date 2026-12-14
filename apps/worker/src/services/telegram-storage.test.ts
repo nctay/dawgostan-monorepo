@@ -6,7 +6,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiMock = vi.hoisted(() => ({ sendPhoto: vi.fn(), sendVideo: vi.fn(), sendAnimation: vi.fn(), sendMediaGroup: vi.fn(), copyMessage: vi.fn() }));
 const inputFileMock = vi.hoisted(() => vi.fn());
-const prismaMock = vi.hoisted(() => ({ asset: { updateMany: vi.fn(), update: vi.fn() } }));
+const prismaMock = vi.hoisted(() => ({
+  asset: { updateMany: vi.fn(), update: vi.fn() },
+  archiveChannel: { findFirst: vi.fn() },
+  $transaction: vi.fn(),
+  $executeRaw: vi.fn(),
+}));
 
 vi.mock("grammy", () => ({
   Bot: class {
@@ -39,6 +44,7 @@ vi.mock("./rate-limit.js", () => ({
 describe("Telegram media spoilers", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    prismaMock.$transaction.mockImplementation(async transaction => transaction(prismaMock));
     prismaMock.asset.updateMany.mockResolvedValue({ count: 1 });
     prismaMock.asset.update.mockResolvedValue({});
     apiMock.sendPhoto.mockResolvedValue({

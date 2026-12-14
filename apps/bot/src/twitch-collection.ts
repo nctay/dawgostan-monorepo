@@ -86,12 +86,12 @@ export async function activeArchiveAccounts(db: Pick<Prisma.TransactionClient, "
   const now = new Date();
   const events = await db.archiveEvent.findMany({
     where: { startsAt: { lte: now }, supersededAt: null, OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
-    select: { name: true, roster: true },
+    select: { id: true, name: true, roster: true },
   });
   return events.flatMap(event => eventRoster.parse(event.roster).flatMap(person => person.accounts
     .filter(account => (!account.validFrom || new Date(account.validFrom) <= now) &&
       (!account.validUntil || new Date(account.validUntil) > now))
-    .map(account => ({ ...account, name: event.name }))));
+    .map(account => ({ ...account, name: event.name, eventId: event.id }))));
 }
 
 function navigation(keyboard: InlineKeyboard) {
@@ -225,19 +225,28 @@ export function registerTwitchCollection(bot: Bot, answerCallback: (ctx: Context
     const streamer = await prisma.streamer.findUnique({
       where: { platform_twitchUserId: { platform, twitchUserId: profile.id } },
       select: { login: true, twitchCollection: { select: { revision: true } }, platformCollection: { select: { revision: true } },
-        publicationWindows: { where: { endsAt: null }, select: { channel: { select: { title: true } } } } },
+        publicationWindows: { where: { endsAt: null, channel: { OR: [{ legacy: null }, { legacyActive: true }] } },
+          select: { channel: { select: { title: true } } } } },
     });
     const token = randomUUID();
     confirmations.set(adminId, { token, profile, enabled, revision: (platform === "twitch" ? streamer?.twitchCollection : streamer?.platformCollection)?.revision ?? 0,
       expiresAt: Date.now() + confirmationMs });
-    const destinations = enabled || privateStreamerLogins.has(profile.login) || (streamer && privateStreamerLogins.has(streamer.login)) ? [] : [...new Set([
-      ...(env.TELEGRAM_PUBLIC_CHANNEL_ID && (platform === "twitch" ? baselineLogins() : platform === "wtv" ?
-        env.WTV_CHANNELS.split(",").map(parseWtvChannel) : env.KICK_CHANNELS.split(",").map(login => login.trim().toLowerCase())).includes(profile.login) ? ["Dawgostan"] : []),
-      ...(await activeArchiveAccounts()).filter(account => account.platform === platform && account.externalId === profile.id).map(account => account.name),
-      ...(streamer?.publicationWindows ?? []).map(window => window.channel.title),
-    ])];
+    const destinations: string[] = [];
+    if (!enabled && !privateStreamerLogins.has(profile.login) && (!streamer || !privateStreamerLogins.has(streamer.login))) {
+      const migrated = await prisma.archiveChannel.findMany({ where: { legacyActive: true }, select: { legacy: true, legacyEventId: true } });
+      const legacyLogins = platform === "twitch" ? baselineLogins() : platform === "wtv"
+        ? env.WTV_CHANNELS.split(",").map(parseWtvChannel) : env.KICK_CHANNELS.split(",").map(login => login.trim().toLowerCase());
+      if (env.TELEGRAM_PUBLIC_CHANNEL_ID && !migrated.some(channel => channel.legacy === "original") && legacyLogins.includes(profile.login)) {
+        destinations.push("Dawgostan");
+      }
+      const managedEvents = new Set(migrated.map(channel => channel.legacyEventId));
+      for (const account of await activeArchiveAccounts()) {
+        if (account.platform === platform && account.externalId === profile.id && !managedEvents.has(account.eventId)) destinations.push(account.name);
+      }
+      destinations.push(...(streamer?.publicationWindows ?? []).map(window => window.channel.title));
+    }
     await ctx.reply(`${enabled ? "Включить" : "Остановить"} сбор аккаунта ${platformName[platform]} · ${profile.login}?` +
-      (destinations.length ? `\nНовые медиа перестанут поступать в: ${destinations.join(", ")}.` : ""), {
+      (destinations.length ? `\nНовые медиа перестанут поступать в: ${[...new Set(destinations)].join(", ")}.` : ""), {
       reply_markup: new InlineKeyboard().text("Подтвердить", `collect:confirm:${token}`).text("Отмена", platform === "twitch" ? "collect:list:0" : `collect:platform:${platform}:0`),
     });
   }

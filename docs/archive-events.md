@@ -36,3 +36,22 @@ The global ignored-author list also blocks `ReYohoho` case-insensitively at inge
 Set `personalChannel: true` on the sole participant in a root feed, as in `apps/worker/config/melharucos-channel.json`. Its captions omit the streamer hashtag and retain the date, sender and message text. Pending deliveries follow the selected ChatPost's `postedAt`, with stable ID tie breaks. Scheduled older posts and unfinished albums hold later queued posts; failed or uncertain deliveries hold the personal feed until reconciled. Other destinations keep their independent ordering and captions. This orders known delivery intents; a media download that finishes after newer posts were already delivered cannot reorder Telegram history.
 
 Historical copies can use the same delivery scope and canonical Telegram media, with future `nextAttemptAt` values to pace the backlog. The saved per-channel rate budget still applies. History transfer does not require downloading or transcoding the media again.
+
+## Migrating the existing public destinations
+
+Run the following inside the production checkout. The check verifies the current source IDs and the publisher's rights in both channels.
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T worker node apps/worker/dist/scripts/migrate-publication.js check
+docker compose -f docker-compose.prod.yml exec -T worker node apps/worker/dist/scripts/migrate-publication.js apply <fingerprint>
+```
+
+Dawgostan retains its existing public queue. The personal channel retains its delivery IDs, captions and order. The rollback command returns both channels to their legacy configuration.
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T worker node apps/worker/dist/scripts/migrate-publication.js rollback
+```
+
+## Publishing saved media
+
+In the admin bot, use `/history @channel YYYY-MM-DD YYYY-MM-DD` with inclusive Moscow dates. Optionally add account selectors such as `twitch:melharucos`. The preview shows the destination, selected accounts and number of unique media items. Confirm to queue that selection. Use `/history` to see progress, pause or resume a job.

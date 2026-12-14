@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { archiveChannelDeliveryScope } from "@dawgostan/core";
+import { archivePublicationScope } from "@dawgostan/core";
 import { InlineKeyboard, type Bot, type Context } from "grammy";
 import { connectPublicationChannel, publicationAccounts, savePublicationChange, type PublicationChange } from "./archive-publication-settings.js";
 import { prisma } from "./prisma.js";
@@ -29,13 +29,13 @@ function accountLine(account: Account) {
   return `${accountName(account)} · сбор ${account.collecting ? "включён" : "выключен"}`;
 }
 
-function destinationInput(input: string) {
+export function destinationInput(input: string) {
   if (/^-100\d{1,13}$/.test(input)) return input;
   const username = /^(?:@|https:\/\/t\.me\/)([a-z][a-z0-9_]{3,31})\/?$/i.exec(input)?.[1];
   return username && `@${username}`;
 }
 
-async function verifyDestination(ctx: Context, input: string) {
+export async function verifyDestination(ctx: Context, input: string) {
   try {
     const signal = telegramSignal(AbortSignal.timeout(8_000));
     const chat = await ctx.api.getChat(input, signal);
@@ -61,7 +61,7 @@ function listButtons(keyboard: InlineKeyboard, prefix: string, offset: number, h
 }
 
 async function showChannels(ctx: Context, offset = 0) {
-  const channels = await prisma.archiveChannel.findMany({ orderBy: { chatId: "asc" }, skip: offset, take: pageSize + 1 });
+  const channels = await prisma.archiveChannel.findMany({ where: { OR: [{ legacy: null }, { legacyActive: true }] }, orderBy: { chatId: "asc" }, skip: offset, take: pageSize + 1 });
   const keyboard = new InlineKeyboard();
   for (const channel of channels.slice(0, pageSize)) {
     keyboard.text(`${channel.title} · ${statusLabel[channel.status]}`, `pub:open:${channel.chatId}`).row();
@@ -77,8 +77,8 @@ async function showChannel(ctx: Context, chatId: string) {
     sources: { where: { endsAt: null }, orderBy: [{ streamer: { login: "asc" } }, { streamerId: "asc" }],
       take: pageSize + 1, include: { streamer: { select: { login: true, platform: true } } } },
   } });
-  if (!channel) { await ctx.reply("Канал не найден. Открой /publish."); return; }
-  const deliveries = await prisma.topicDelivery.groupBy({ by: ["status"], where: { chatId, scope: archiveChannelDeliveryScope }, _count: true });
+  if (!channel || (channel.legacy && !channel.legacyActive)) { await ctx.reply("Канал не найден. Открой /publish."); return; }
+  const deliveries = await prisma.topicDelivery.groupBy({ by: ["status"], where: { chatId, scope: archivePublicationScope(channel) }, _count: true });
   const lines = [channel.title, channel.username ? `@${channel.username} · ${chatId}` : chatId, statusLabel[channel.status]];
   lines.push(...channel.sources.slice(0, pageSize).map(source => accountName(source.streamer)));
   if (channel.sources.length > pageSize) lines.push("Все выбранные аккаунты доступны при редактировании.");
@@ -86,6 +86,7 @@ async function showChannel(ctx: Context, chatId: string) {
   const keyboard = new InlineKeyboard().text("Выбрать аккаунты", `pub:pick:${chatId}`).row();
   if (channel.status === "active") keyboard.text("Завершить", `pub:finish:${chatId}`);
   if (channel.status === "active" || channel.status === "finished") keyboard.text("Отключить сразу", `pub:disable:${chatId}`);
+  keyboard.row().text("История", `history:channel:${chatId}`);
   keyboard.row().text("Обновить", `pub:open:${chatId}`).text("Каналы", "pub:list:0");
   await ctx.reply(lines.join("\n"), { reply_markup: keyboard });
 }
@@ -147,7 +148,7 @@ export function registerArchivePublication(bot: Bot, answerCallback: (ctx: Conte
     const channel = await prisma.archiveChannel.findUnique({ where: { chatId }, include: {
       sources: { where: { endsAt: null }, select: { streamerId: true } },
     } });
-    if (!channel) return expired(ctx);
+    if (!channel || (channel.legacy && !channel.legacyActive)) return expired(ctx);
     const draft: Draft = { key: key(), channel, selected: new Set(), initial: new Set(), accounts: [], expiresAt: Date.now() + draftLifetime };
     drafts.set(ctx.from.id, draft);
     const action = ctx.match[1];
