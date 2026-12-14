@@ -143,7 +143,7 @@ export async function runKickCollector(signal: AbortSignal, options: CollectorOp
             currentSocket.once("open", resolve);
             currentSocket.once("close", () => reject(new KickError("socket_closed")));
           });
-          const ack = await command("connect", { token: auth.token, name: "nasral" });
+          const ack = await command("connect", { token: auth.token, name: "dawgostan-archive" });
           heartbeatMs = typeof ack.ping === "number" && ack.ping > 0 ? ack.ping * 1000 : Infinity;
           pong = ack.pong === true;
           scheduleRefresh(ack, auth.ttl);

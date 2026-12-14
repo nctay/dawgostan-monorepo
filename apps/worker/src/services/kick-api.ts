@@ -36,7 +36,7 @@ export class KickApi {
       let response: Response;
       try {
         response = await this.request(url, { method: body ? "POST" : "GET",
-          headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "NASRAL-archive/1.0" },
+          headers: { Accept: "application/json", "Content-Type": "application/json", "User-Agent": "Dawgostan-archive/1.0" },
           ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.any([this.signal, AbortSignal.timeout(10_000)]) });
       } catch { throw new KickError("rest_unavailable"); }
       if ((response.status === 429 || response.status >= 500) && attempt < 2) {
